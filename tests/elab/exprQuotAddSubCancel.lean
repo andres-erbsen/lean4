@@ -212,43 +212,36 @@ def isExecTelescope : Lean.Expr → Bool
 /-! ## Solver 1: `exec_eval` in `TacticM` -/
 
 section
-open Elab Tactic
+open Elab Tactic MainGoal
 
 /-- Closes an evaluation or lookup goal `lhs = some ?v` with a precondition
 `h : lhs = some v`. -/
 def closeByHyp : TacticM Bool := do
   let tgt ← getMainTarget
-  let r ← Tactic.firstHyp? fun h ty => do
+  let r ← firstHyp? fun h ty => do
     match ty with
     | `(expr/reducible| (_ : Option Word) = some _) =>
       unless ← isDefEq ty tgt do failure
-      (← getMainGoal).assign h
-      replaceMainGoal []
+      exact h (check := false)
     | _ => failure
   return r.isSome
 
 /-- Closes the main goal if the path condition `h : v = 0` / `h : v ≠ 0` just introduced is
 infeasible: refuted by `decide` (for closed `v`), or contradicting an earlier path condition. -/
-def pruneInfeasible (h : FVarId) : TacticM Bool := withMainContext do
-  let g ← getMainGoal
-  let p ← instantiateMVars (← h.getType)
+def pruneInfeasible (h : Lean.Expr) : TacticM Bool := withMainContext do
+  let p ← getHypType h
   match (modulo := reducible) p with
   | `((_ : Word) = 0) => pure ()
   | `((_ : Word) ≠ 0) => pure ()
   | _ => return false
-  let tgt ← g.getType
   if !p.hasFVar && !p.hasMVar && (← whnfD (← mkDecide (mkNot p))).isConstOf ``true then
-    g.assign (← mkAbsurd tgt (.fvar h) (← mkDecideProof (mkNot p)))
-    replaceMainGoal []
+    exact (mkAbsurd (← getMainTarget) h (← mkDecideProof (mkNot p)))
     return true
-  let r ← Tactic.firstHyp? (except := [.fvar h]) fun h' ty => do
+  let r ← firstHyp? (except := [h]) fun h' ty => do
     match (modulo := reducible) p, ty with
-    | `(¬ (?q : Prop)), `($q) =>
-      g.assign (← mkAbsurd tgt h' (.fvar h))
-    | _, `(¬ $p) =>
-      g.assign (← mkAbsurd tgt (.fvar h) h')
+    | `(¬ (?q : Prop)), `($q) => absurd h' h
+    | _, `(¬ $p) => absurd h h'
     | _, _ => failure
-    replaceMainGoal []
   return r.isSome
 
 /-- Evaluates expressions and map lookups in a symbolic state. -/
@@ -278,32 +271,29 @@ def unfoldCmd (c : Lean.Expr) : MetaM Simp.Result := do
 
 /-- One step of `exec_eval` on the main goal. -/
 def execEvalStep : TacticM Unit := withMainContext do
-  let g ← getMainGoal
-  let apply (rule : Lean.Expr) : TacticM Unit := do replaceMainGoal (← g.apply rule)
-  match (modulo := reducible) (← instantiateMVars (← g.getType)).headBeta with
-  | `(Exec .skip _ _ _ _) => apply (mkConst ``Exec.skip)
-  | `(Exec (.seq _ _) _ _ _ _) => apply (mkConst ``Exec.seq_cps)
-  | `(Exec (.set _ _) _ _ _ _) => apply (mkConst ``Exec.set)
-  | `(Exec (.unset _) _ _ _ _) => apply (mkConst ``Exec.unset)
-  | `(Exec (.input _) _ _ _ _) => apply (mkConst ``Exec.input)
-  | `(Exec (.output _) _ _ _ _) => apply (mkConst ``Exec.output)
-  | `(Exec (.cond _ _ _) _ _ _ _) => apply (mkConst ``Exec.cond_split)
+  match (modulo := reducible) (← getMainTarget).headBeta with
+  | `(Exec .skip _ _ _ _) => applyDecl ``Exec.skip
+  | `(Exec (.seq _ _) _ _ _ _) => applyDecl ``Exec.seq_cps
+  | `(Exec (.set _ _) _ _ _ _) => applyDecl ``Exec.set
+  | `(Exec (.unset _) _ _ _ _) => applyDecl ``Exec.unset
+  | `(Exec (.input _) _ _ _ _) => applyDecl ``Exec.input
+  | `(Exec (.output _) _ _ _ _) => applyDecl ``Exec.output
+  | `(Exec (.cond _ _ _) _ _ _ _) => applyDecl ``Exec.cond_split
   | `(Exec ?c ?t ?m ?l ?post) =>
     let r ← unfoldCmd c
     apply (mkAppN (mkConst ``Exec.congr_cmd) #[c, r.expr, t, m, l, post, ← r.getProof])
-  | `((_ : Option Word) = some _) => focus do
+  | `((_ : Option Word) = some _) =>
     evalTactic (← `(tactic| try exec_simp))
-    let [g] ← getUnsolvedGoals | return
-    if (← observing? g.refl).isSome then replaceMainGoal []; return
+    if (← getUnsolvedGoals).isEmpty then return
+    if ← tryCommit refl then return
     if ← closeByHyp then return
-    throwError "exec_eval: cannot evaluate{indentExpr (← g.getType)}"
+    throwError "exec_eval: cannot evaluate{indentExpr (← getMainTarget)}"
   | ty =>
     if isExecTelescope ty then
-      let (h, g) ← g.intro1
-      replaceMainGoal [g]
+      let h ← intro
       discard <| pruneInfeasible h
     else
-      focus (evalTactic (← `(tactic| exec_post)))
+      evalTactic (← `(tactic| exec_post))
 
 /-- Symbolically executes all `Exec` goals, discharging side goals and postconditions. -/
 def execEvalCore : TacticM Unit :=
@@ -320,7 +310,7 @@ end
 /-! ## Solver 2: `exec_sym` in `GrindTacticM` (`sym =>` mode) -/
 
 section
-open Elab Lean.Elab.Tactic.Grind Lean.Elab.ConfigEval
+open Elab Tactic.Grind MainGoal Lean.Elab.ConfigEval
 
 /-- `Sym.simp` methods: ground evaluation, then rewriting with `declNames`. -/
 def mkMethods (declNames : Array Name) : MetaM Sym.Simp.Methods := do
@@ -351,26 +341,21 @@ scoped syntax (name := execSymPort) "exec_sym" optConfig : grind
 
 /-- Closes the main goal if the path condition `h : v = 0` / `h : v ≠ 0` just introduced is
 infeasible: refuted by `decide` (for closed `v`), or contradicting an earlier path condition. -/
-def pruneInfeasibleSym (h : FVarId) : GrindTacticM Bool := withMainContext do
-  let g := (← getMainGoal).mvarId
-  let p ← instantiateMVars (← h.getType)
+def pruneInfeasibleSym (h : Lean.Expr) : GrindTacticM Bool := do
+  let p ← getHypType h
   match (modulo := reducible) p with
   | `((_ : Word) = 0) => pure ()
   | `((_ : Word) ≠ 0) => pure ()
   | _ => return false
-  let tgt ← g.getType
   if !p.hasFVar && !p.hasMVar && (← whnfD (← mkDecide (mkNot p))).isConstOf ``true then
-    g.assign (← mkAbsurd tgt (.fvar h) (← mkDecideProof (mkNot p)))
-    replaceMainGoal []
+    let pf ← withMainContext <| mkAbsurd (← getMainTarget) h (← mkDecideProof (mkNot p))
+    exact pf
     return true
-  let r ← firstHyp? (except := [.fvar h]) fun h' ty => do
+  let r ← firstHyp? (except := [h]) fun h' ty => do
     match (modulo := reducible) p, ty with
-    | `(¬ (?q : Prop)), `($q) =>
-      g.assign (← mkAbsurd tgt h' (.fvar h))
-    | _, `(¬ $p) =>
-      g.assign (← mkAbsurd tgt (.fvar h) h')
+    | `(¬ (?q : Prop)), `($q) => absurd h' h
+    | _, `(¬ $p) => absurd h h'
     | _, _ => failure
-    replaceMainGoal []
   return r.isSome
 
 /-- The `exec_sym` loop. -/
@@ -395,7 +380,8 @@ def execSymCore (cfg : ExecSymConfig) : GrindTacticM Unit := do
   /- Simplifies the remaining premises iff `cfg.eager`. -/
   let simpRest : GrindTacticM Unit := do
     if cfg.eager then discard <| simpMainGoal evalM (cacheKey? := cacheKey?)
-  whileGoals (headBeta := true) do
+  whileGoals do
+    headBetaMainGoal
     match (modulo := sym) ← getMainTarget with
     | `(Exec .skip _ _ _ _) => applyDecl ``Exec.skip
     | `(Exec (.seq _ _) _ _ _ _) => applyDecl ``Exec.seq_cps
@@ -408,25 +394,21 @@ def execSymCore (cfg : ExecSymConfig) : GrindTacticM Unit := do
     | `(Exec (.cond _ _ _) _ _ _ _) =>
       andThenSubgoals (applyDecl ``Exec.cond_split) solveLookup simpRest
     | `(Exec ?c ?t ?m ?l ?post) =>
-      let goal ← getMainGoal
-      goal.mvarId.withContext do
-        let some f := c.getAppFn.constName? | throwError "exec_sym: cannot unfold{indentExpr c}"
-        let .step c' pf .. ← liftSymM <|
-          Sym.Simp.SimpM.run' (methods := ← getUnfoldMethods f) (Sym.Simp.simp c)
-          | throwError "exec_sym: cannot unfold{indentExpr c}"
-        let c' ← liftSymM (Sym.share c')
-        let g ← mkFreshExprSyntheticOpaqueMVar (← `(expr/sym| Exec $c' $t $m $l $post))
-        let prf := mkAppN (mkConst ``Exec.congr_cmd) #[c, c', t, m, l, post, pf, g]
-        goal.mvarId.assign prf
-        replaceMainGoal [{ goal with mvarId := g.mvarId! }]
+      let some f := c.getAppFn.constName? | throwError "exec_sym: cannot unfold{indentExpr c}"
+      let .step c' pf .. ← liftSymM <|
+        Sym.Simp.SimpM.run' (methods := ← getUnfoldMethods f) (Sym.Simp.simp c)
+        | throwError "exec_sym: cannot unfold{indentExpr c}"
+      refine `(expr/sym| @Exec.congr_cmd $c $c' $t $m $l $post $pf ?_)
     | ty =>
       if isExecTelescope ty then
-        let (h, _) ← intro1
+        let h ← intro
         discard <| pruneInfeasibleSym h
       else
         unless ← simpMainGoal postM { maxSteps := 100000 } do
-          focus <| evalGrindTactic
-            (← `(grind| first (internalize_all; finish) (cbv <;> finish)))
+          first [
+            (do internalizeAll; finish),
+            evalGrindTactic (← `(grind| cbv <;> finish))
+          ]
 
 @[grind_tactic execSymPort] def evalExecSym : GrindTactic := fun stx => do
   let cfg ← elabExecSymConfig stx[1]

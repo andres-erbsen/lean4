@@ -7,17 +7,17 @@ A tiny arithmetic normalizer and a few goal-transforming tactics built from `exp
 
 - `natStep?`: consecutive single-column arms, automatically indexed by a discrimination tree,
   each returning the rewritten term and an equality proof built from a term template;
-- `nat_norm`: contextual `rewrite` driven by `subterms`, `kabstract` and `MVarId.rewrite`;
+- `nat_norm`: contextual `rwTarget` driven by `subterms` and `natStep?`;
 - `succ_to_add`: contextual `change` (even under quantifiers) via `subtermsUnderBinders` and
   `ExprContext.fill`;
 - `split_bool_match`: case analysis on `matchDiscriminants` filtered by a typed pattern;
-- `and_skeleton`: proof skeletons whose `?l`/`?r` holes become the new goals;
+- `and_skeleton`: proof skeletons refined via `refine` whose `?l`/`?r` holes become the new goals;
 - how the matching relation (`/structural`, `/reducible`, `/instances`, `/defeq`, `±flags`,
   `[items]`, `match (modulo := rel)`) decides which spellings of a term a pattern accepts.
 -/
 
 namespace ExprQuotRewriting
-open Lean Meta Elab Tactic
+open Lean Meta Elab Tactic MainGoal
 
 /-- One normalization step `e = e'` with its proof, or `none` if no rule applies at the root. -/
 def natStep? (e : Expr) : MetaM (Option (Expr × Expr)) := do
@@ -31,19 +31,19 @@ def natStep? (e : Expr) : MetaM (Option (Expr × Expr)) := do
   | _ => return none
 
 /-- `nat_norm`: rewrite with `natStep?` at the outermost matching subterm until none is left. -/
-elab "nat_norm" : tactic => withMainContext do
-  let mut goal ← getMainGoal
+elab "nat_norm" : tactic => do
   repeat
-    let tgt ← instantiateMVars (← goal.getType)
-    let mut eq? := none
-    for (sub, _) in subterms tgt do
-      if let some (_, pf) ← natStep? sub then
-        eq? := some pf
-        break
+    let eq? ← withMainContext do
+      let tgt ← getMainTarget
+      let mut res := none
+      for (sub, _) in subterms tgt do
+        if let some (_, pf) ← natStep? sub then
+          res := some pf
+          break
+      pure res
     let some eq := eq? | break
-    let r ← goal.rewrite tgt eq
-    goal ← goal.replaceTargetEq r.eNew r.eqProof
-  replaceMainGoal (if (← observing? goal.refl).isSome then [] else [goal])
+    rwTarget eq
+  try_ refl
 
 example (a b : Nat) : (a + 0) * 1 + (b - b) + 0 * (a * 0) = a := by
   nat_norm
@@ -53,9 +53,8 @@ example (a b : Nat) : (a + 0) * 1 + (b - b) + 0 * (a * 0) = a := by
 into the defeq `n + 1`.
 -/
 elab "succ_to_add" : tactic => withMainContext do
-  let goal ← getMainGoal
   for case (`(Nat.succ ?n), ctx) in subtermsUnderBinders (← getMainTarget) do
-    replaceMainGoal [← goal.replaceTargetDefEq (ctx.fill (← `(expr| ($n : Nat) + 1)))]
+    change (ctx.fill (← `(expr| ($n : Nat) + 1)))
     return
   throwError "succ_to_add: no `Nat.succ` found"
 
@@ -74,8 +73,7 @@ example : ∀ n, Nat.succ n = n + 1 := by
 elab "split_bool_match" : tactic => withMainContext do
   for case (`(expr/reducible| (?b : Bool)), _) in matchDiscriminants (← getMainTarget) do
     if b.isFVar then
-      let subgoals ← (← getMainGoal).cases b.fvarId!
-      replaceMainGoal (subgoals.map (·.mvarId)).toList
+      cases b
       return
   throwError "split_bool_match: no Boolean discriminant"
 
@@ -83,12 +81,9 @@ example (b : Bool) : (match b with | true => 2 | false => 1 + 1) = 2 := by
   split_bool_match <;> rfl
 
 /-- `and_skeleton`: refine `⊢ a ∧ b` with `And.intro ?l ?r`; the two holes become new goals. -/
-elab "and_skeleton" : tactic => withMainContext do
-  let goal ← getMainGoal
+elab "and_skeleton" : tactic => do
   let `(?a ∧ ?b) ← getMainTarget | throwError "and_skeleton: not a conjunction"
-  let pf ← `(expr| (And.intro ?l ?r : $a ∧ $b))
-  goal.assign pf
-  replaceMainGoal (← getMVarsNoDelayed pf).toList
+  refine `(expr| (And.intro ?l ?r : $a ∧ $b))
 
 example (p q : Prop) (hp : p) (hq : q) : p ∧ q := by
   and_skeleton

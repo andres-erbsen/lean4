@@ -6,7 +6,7 @@ import Lean
 - `typecheck` proves typing derivations of a small lambda calculus by dispatching on the main goal
   with `` `(expr| ...) `` patterns and `Tactic.whileGoals` / `Tactic.andThenSubgoals`.
 - `refute_intros` introduces hypotheses one at a time via `whileGoals` and closes the goal inline
-  using `MVarId.firstHyp?` + `` `(expr/reducible| ...) `` as soon as the newest hypothesis is
+  using `firstHyp` + `` `(expr/reducible| ...) `` as soon as the newest hypothesis is
   contradictory (`x ≠ x`, distinct constructors, `decide`-refutable closed prop, or `p` vs `¬ p`).
 -/
 
@@ -36,80 +36,71 @@ def double : Tm := .lam .nat (.add (.var 0) (.var 0))
 def choose : Tm := .lam .bool (.lam .nat (.ite (.var 1) (.var 0) (.lit 0)))
 
 section Tactics
-open Lean Meta Elab Tactic
+open Lean Meta Elab Tactic MainGoal
 
 /-- Unfolds a `let`-bound or global term definition `t` inside `HasType Γ t τ`. -/
-def unfoldTmGoal (g : MVarId) : MetaM MVarId := g.withContext do
-  let `(HasType ?γ ?t ?τ) ← g.getType
+def unfoldTmGoal : TacticM Unit := withMainContext do
+  let `(HasType ?γ ?t ?τ) ← getMainTarget
     | throwError "unfoldTmGoal: expected HasType goal"
   if let .fvar fv := t.getAppFn then
     if let some v ← fv.getValue? then
-      return ← g.replaceTargetDefEq (← `(expr| HasType $γ $(v.betaRev t.getAppRevArgs) $τ))
+      change `(expr| HasType $γ $(v.betaRev t.getAppRevArgs) $τ)
+      return
   let some f := t.getAppFn.constName?
     | throwError "unfoldTmGoal: cannot unfold{indentExpr t}"
   let r ← Lean.Meta.unfold t f
   if r.expr == t then
     throwError "unfoldTmGoal: cannot unfold{indentExpr t}"
   match r.proof? with
-  | none => g.replaceTargetDefEq (← `(expr| HasType $γ $(r.expr) $τ))
-  | some pf =>
-    let newG ← mkFreshExprSyntheticOpaqueMVar (← `(expr| HasType $γ $(r.expr) $τ))
-    g.assign (mkAppN (mkConst ``HasType.congr_tm) #[γ, t, r.expr, τ, pf, newG])
-    return newG.mvarId!
+  | none => change `(expr| HasType $γ $(r.expr) $τ)
+  | some pf => apply (mkAppN (mkConst ``HasType.congr_tm) #[γ, t, r.expr, τ, pf])
 
 /-- One `typecheck` step on the main goal. -/
-partial def tcStep : TacticM Unit := withMainContext do
-  let apply (rule : Name) : TacticM Unit := do
-    replaceMainGoal (← (← getMainGoal).apply (← mkConstWithFreshMVarLevels rule))
+partial def tcStep : TacticM Unit := do
   match ← getMainTarget with
-  | `(HasType _ (.lit _) _) => apply ``HasType.lit
-  | `(HasType _ .tt _) => apply ``HasType.tt
+  | `(HasType _ (.lit _) _) => applyDecl ``HasType.lit
+  | `(HasType _ .tt _) => applyDecl ``HasType.tt
   | `(HasType _ (.var _) _) =>
-    andThenSubgoals (apply ``HasType.var) (first := do (← getMainGoal).refl)
-  | `(HasType _ (.add _ _) _) => apply ``HasType.add
-  | `(HasType _ (.ite _ _ _) _) => apply ``HasType.ite
-  | `(HasType _ (.lam _ _) _) => apply ``HasType.lam
+    andThenSubgoals (applyDecl ``HasType.var) (first := refl)
+  | `(HasType _ (.add _ _) _) => applyDecl ``HasType.add
+  | `(HasType _ (.ite _ _ _) _) => applyDecl ``HasType.ite
+  | `(HasType _ (.lam _ _) _) => applyDecl ``HasType.lam
   | `(HasType _ (.app _ _) _) =>
     -- `HasType.app` leaves `?α` open; checking the function first assigns it, and the
     -- assigned `?α` goal is then skipped instead of being dispatched to `rest`.
-    andThenSubgoals (apply ``HasType.app) (first := whileGoals tcStep)
-  | `(HasType _ _ _) => replaceMainGoal [← unfoldTmGoal (← getMainGoal)]
+    andThenSubgoals (applyDecl ``HasType.app) (first := whileGoals tcStep)
+  | `(HasType _ _ _) => unfoldTmGoal
   | tgt => throwError "typecheck: unexpected goal{indentExpr tgt}"
 
 /-- `typecheck` proves every open `HasType` goal. -/
 elab "typecheck" : tactic => whileGoals tcStep
 
-/-- Single-hypothesis refutation defined inline via `MVarId.firstHyp?` + `expr` quotations. -/
-def refuteHyp? (g : MVarId) (h : FVarId) : MetaM Bool := g.withContext do
-  let p ← instantiateMVars (← h.getType)
-  let tgt ← g.getType
+/-- Single-hypothesis refutation defined inline via `MainGoal.firstHyp` + `expr` quotations. -/
+def refuteHyp (h : Expr) : TacticM Unit := withMainContext do
+  let p ← getHypType h
   match (modulo := reducible) p with
   | `(@Eq _ ?x ?y) =>
     if let (some c₁, some c₂) := (← matchConstructorApp? x, ← matchConstructorApp? y) then
       if c₁.name != c₂.name then
-        g.assign (← mkNoConfusion tgt (.fvar h))
-        return true
+        if (← injection h).isNone then return
   | `(¬ (@Eq _ ?x $x)) =>
-    g.assign (← mkAbsurd tgt (← mkEqRefl x) (.fvar h))
-    return true
+    absurd (← mkEqRefl x) h
+    return
   | _ => pure ()
   if !p.hasFVar && !p.hasMVar then
     if let some prf ← observing? (mkDecideProof (mkNot p)) then
-      g.assign (← mkAbsurd tgt (.fvar h) prf)
-      return true
-  let res? ← g.firstHyp? (except := [.fvar h]) fun h' ty => do
+      absurd h prf
+      return
+  firstHyp (except := [h]) fun h' ty => do
     match (modulo := reducible) p, ty with
-    | `(¬ (?q : Prop)), `($q) =>
-      g.assign (← mkAbsurd tgt h' (.fvar h))
-    | _, `(¬ $p) =>
-      g.assign (← mkAbsurd tgt (.fvar h) h')
+    | `(¬ (?q : Prop)), `($q) => absurd h' h
+    | _, `(¬ $p) => absurd h h'
     | _, _ => failure
-  return res?.isSome
 
 /-- `refute_intros`: introduce hypotheses until the newest one refutes the goal. -/
 elab "refute_intros" : tactic => whileGoals do
-  let (h, g) ← (← getMainGoal).intro1
-  replaceMainGoal (if ← refuteHyp? g h then [] else [g])
+  withIntro fun h =>
+    try_ (refuteHyp h)
 
 end Tactics
 
@@ -137,7 +128,7 @@ example (P : Prop) (b : Bool) : ¬b = true → (n : Nat) → b = true → P := b
 
 section WhileGoalsFocusRegression
 
-open Lean Meta Elab Tactic
+open Lean Meta Elab Tactic MainGoal
 
 -- Old behavior (`Q10`/`D1`): `whileGoals` ran `step` with ALL remaining sibling goals visible
 -- in `getUnsolvedGoals`, so a `step` inspecting `(← getUnsolvedGoals).isEmpty` after closing its
@@ -149,13 +140,11 @@ example : (True ∧ True) ∧ True := by
   run_tac
     let seenEmptyAfterClose ← IO.mkRef 0
     whileGoals do
-      let g ← getMainGoal
       match ← getMainTarget with
       | `(_ ∧ _) =>
-        replaceMainGoal (← g.apply (mkConst ``And.intro))
+        constructor
       | `(True) =>
-        g.assign (mkConst ``True.intro)
-        replaceMainGoal []
+        exact (mkConst ``True.intro)
         if (← getUnsolvedGoals).isEmpty then
           seenEmptyAfterClose.modify (· + 1)
       | tgt => throwError "unexpected goal{indentExpr tgt}"

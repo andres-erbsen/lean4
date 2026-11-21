@@ -13,7 +13,7 @@ Ports two core automation patterns from Adam Chlipala's *Formal Reasoning About 
 -/
 
 namespace ExprQuotUseCaseFrap
-open Lean Meta Elab Tactic
+open Lean Meta Elab Tactic MainGoal
 
 /-! ## Part A: Verified Propositional Sequent Reflection (`ProofByReflection.v`) -/
 
@@ -190,16 +190,15 @@ scoped elab "my_tauto" : tactic => do
   while true do
     let `(expr| ∀ _ : ?T, _) ← withMainContext getMainTarget | break
     if ← withMainContext (isProp T) then break
-    evalTactic (← `(tactic| intro))
+    discard intro
   withMainContext do
     let tgt ← getMainTarget
     let vars ← varsIn tgt []
     let varsExpr ← vars.foldrM (fun v acc => `(expr| ($v : Prop) :: ($acc : List Prop)))
       (← `(expr| ([] : List Prop)))
-    let denoted ← `(expr| formulaDenote (nthProp $varsExpr) $(← reifyFormula tgt vars))
-    replaceMainGoal [← (← getMainGoal).replaceTargetDefEq denoted]
-    liftMetaTactic fun g => g.apply (mkConst ``checkFormula_sound)
-    evalTactic (← `(tactic| rfl))
+    change `(expr| formulaDenote (nthProp $varsExpr) $(← reifyFormula tgt vars)) (check := false)
+  applyDecl ``checkFormula_sound
+  refl
 
 theorem tauto_quantified_and_nonprop_arrow (Even : Nat → Prop)
     (D : ∀ n, n > 0 → Prop) (k : Nat) (Q : Prop) :
@@ -213,31 +212,10 @@ theorem tauto_classical_peirce (A B : Prop) :
 
 /-! ## Part B: Transition-System Invariants (`TransitionSystems.v`) -/
 
-private def tryCommit (t : TacticM Unit) : TacticM Bool :=
-  Term.withoutTacticIncrementality true <| Term.withoutErrToSorry <| withoutRecover do
-    let s ← Tactic.saveState
-    Tactic.tryCatch (t *> pure true) fun _ => do s.restore (restoreInfo := true); return false
-
-private partial def repeatAll (t : TacticM Unit) : TacticM Unit := do
-  let mut acc := #[]
-  for g in ← getUnsolvedGoals do
-    setGoals [g]
-    if ← tryCommit t then repeatAll t; acc := acc ++ (← getUnsolvedGoals)
-    else acc := acc.push g
-  setGoals acc.toList
-
-private def allGoals (t : TacticM Unit) : TacticM Unit := do
-  let mut acc := #[]
-  for g in ← getUnsolvedGoals do
-    setGoals [g]; t; acc := acc ++ (← getUnsolvedGoals)
-  setGoals acc.toList
-
 /-- Case-splits `h` (generalizing non-`fvar` indices if needed) and prunes contradictions. -/
 def invertHyp (h : Expr) : TacticM Unit := focus do
-  liftMetaTactic fun g => g.withContext do
-    let s ← saveState
-    let gs ← try pure ((← g.cases h.fvarId!).toList.map (·.mvarId)) catch _ =>
-      restoreState s
+  unless ← tryCommit (cases h) do
+    let h' ← liftMetaTacticAux fun g => do
       let ty ← whnf (← inferType h)
       let .const indName _ := ty.getAppFn | throwError "invertHyp: not inductive: {ty}"
       let .inductInfo indVal ← getConstInfo indName | throwError "invertHyp: not inductive"
@@ -245,57 +223,59 @@ def invertHyp (h : Expr) : TacticM Unit := focus do
         { expr := a, xName? := some `idx, hName? := some `heq : GeneralizeArg }
       if genArgs.isEmpty then throwError "invertHyp: cases failed on {h} : {ty}"
       let (fvarSubst, _, g') ← g.generalizeHyp genArgs #[h.fvarId!]
-      pure ((← g'.cases (fvarSubst.apply h).fvarId!).toList.map (·.mvarId))
-    gs.filterM fun g' => notM (g'.contradictionCore { emptyType := false })
-  allGoals (evalTactic (← `(tactic| try subst_vars)))
+      return (fvarSubst.apply h, [g'])
+    cases h'
+  allGoals do
+    unless ← tryCommit (contradiction { emptyType := false }) do
+      substVars
 
 private def propositionalStep : TacticM Unit := withMainContext do
-  let g ← getMainGoal
   let tgt ← getMainTarget
-  let hyps ← localHypTypes (reverse := true)
-  for case (h, `(expr/reducible| $tgt)) in hyps do g.assign h; replaceMainGoal []; return
+  let hyps ← getMainHyps (reverse := true)
+  for case (h, `(expr/reducible| $tgt)) in hyps do exact h; return
   match (modulo := reducible) tgt with
-  | `(True) => g.assign (mkConst ``True.intro); replaceMainGoal []; return
-  | `(?x = $x) => let _ := x; evalTactic (← `(tactic| rfl)); return
-  | `(_ ∧ _) => replaceMainGoal (← g.apply (mkConst ``And.intro)); return
-  | `(_ ↔ _) => replaceMainGoal (← g.apply (mkConst ``Iff.intro)); return
-  | `(¬ _) => evalTactic (← `(tactic| intro)); return
-  | `((?P : Prop) → _) => let _ := P; evalTactic (← `(tactic| intro)); return
+  | `(True) => exact (mkConst ``True.intro); return
+  | `(?x = $x) => let _ := x; refl; return
+  | `(_ ∧ _) => applyDecl ``And.intro; return
+  | `(_ ↔ _) => applyDecl ``Iff.intro; return
+  | `(¬ _) => discard intro; return
+  | `((?P : Prop) → _) => let _ := P; discard intro; return
   | _ => pure ()
   for (h, ty) in hyps do
     match (modulo := reducible) ty with
     | `(False) | `(_ ∧ _)
     | `(_ ∨ _) | `(Exists _) =>
-      replaceMainGoal ((← g.cases h.fvarId!).toList.map (·.mvarId)); return
+      cases h; return
     | _ => pure ()
   firstHyp fun h1 => fun
     | `(expr/reducible| (?P : Prop) → ?Q) => do
       let _ := Q
       firstHyp (except := [h1]) fun h2 => fun
         | `(expr/reducible| $P) => do
-          let (_, g') ← g.withContext <| g.note (← h1.fvarId!.getUserName) (mkApp h1 h2)
-          replaceMainGoal [← g'.clear h1.fvarId!]
+          let h1Name ← h1.fvarId!.getUserName
+          discard <| note (mkApp h1 h2) h1Name
+          clear h1
         | _ => failure
     | _ => failure
 
-private def frapSimpStep : TacticM Unit := do
-  let snap : TacticM _ := do (← getUnsolvedGoals).mapM fun g => g.withContext do
-    return (← instantiateMVars (← g.getType), (← localHypTypes).size)
-  let before ← snap
+private def frapSimpStep : TacticM Unit := progress do
+  let thms := #[``eq_self_iff_true, ``true_and, ``and_true, ``true_or, ``or_true,
+    ``true_implies, ``false_implies, ``not_true_eq_false, ``not_false_eq_true,
+    ``Bool.false_eq_true, ``Bool.true_eq_false]
+  let mut s : SimpTheorems := {}
+  for name in thms do s ← s.addConst name
+  let ctx ← Simp.mkContext (config := { failIfUnchanged := false })
+    (simpTheorems := #[s]) (congrTheorems := ← Meta.getSimpCongrTheorems)
   allGoals do
-    evalTactic (← `(tactic| intros))
-    evalTactic (← `(tactic| try simp only [eq_self_iff_true, true_and, and_true, true_or, or_true,
-      true_implies, false_implies, not_true_eq_false, not_false_eq_true,
-      Bool.false_eq_true, Bool.true_eq_false] at *))
-    evalTactic (← `(tactic| try subst_vars))
+    discard intros
+    unless ← simpMainGoal ctx (atHyps := true) do
+      substVars
   repeatAll propositionalStep
-  let gs ← (← getUnsolvedGoals).filterM fun g => notM (g.contradictionCore { emptyType := false })
-  setGoals gs
-  if before == (← snap) then throwError "frap_simp: no progress"
+  allGoals (try_ do contradiction { emptyType := false })
 
 scoped elab "frap_simp" : tactic => do
   repeatAll frapSimpStep
-  allGoals (evalTactic (← `(tactic| try omega)))
+  allGoals (try_ (evalTactic (← `(tactic| omega))))
 
 inductive PC where | idle | crit deriving DecidableEq
 abbrev LockState := PC × PC × Bool × Nat × Nat × Nat

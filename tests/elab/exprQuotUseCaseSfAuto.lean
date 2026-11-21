@@ -11,25 +11,7 @@ Self-contained ports of two classic Rocq `match goal` chapters:
 -/
 
 namespace ExprQuotUseCaseSfAuto
-open Lean Meta Elab Tactic
-
-/-- Runs `t` without incrementality/recovery, committing on success and restoring state on error. -/
-def tryCommit (t : TacticM Unit) : TacticM Bool :=
-  Term.withoutTacticIncrementality true <| Term.withoutErrToSorry <| withoutRecover do
-    let s ← Tactic.saveState
-    Tactic.tryCatch (t *> pure true) fun _ => do s.restore (restoreInfo := true); return false
-
-/-- Ltac's `repeat t` across all current goals, stopping per branch when `t` fails. -/
-partial def repeatAll (t : TacticM Unit) : TacticM Unit := do
-  let mut acc := #[]
-  for g in ← getUnsolvedGoals do
-    setGoals [g]
-    if ← tryCommit t then repeatAll t; acc := acc ++ (← getUnsolvedGoals)
-    else acc := acc.push g
-  setGoals acc.toList
-
-private def goalSnapshot (g : MVarId) : MetaM (Expr × Array Expr) := g.withContext do
-  return (← instantiateMVars (← g.getType), (← localHypTypes).map (·.2))
+open Lean Meta Elab Tactic MainGoal
 
 /-! ## Part A: Software Foundations Vol. 1 (`Auto.v`) -/
 
@@ -76,9 +58,8 @@ scoped elab "find_rwd" : tactic => do
     | `(expr/reducible| (?E : Bool) = true) =>
       firstHyp (except := [h1]) fun h2 => fun
         | `(expr/reducible| ($E : Bool) = false) => do
-          let g ← getMainGoal
-          g.assign (← mkNoConfusion (← g.getType) (← mkEqTrans (← mkEqSymm h1) h2))
-          replaceMainGoal []
+          let tgt ← getMainTarget
+          exact (mkNoConfusion tgt (← mkEqTrans (← mkEqSymm h1) h2))
         | _ => failure
     | _ => failure
 
@@ -90,8 +71,8 @@ Ltac find_eqn := match goal with
   end.
 ```
 Miller higher-order `?L x = ?R x` avoids variable-escape rejection when `x` occurs in `R`;
-`Lean.Meta.subst` eliminates `FVar` equations globally across the telescope, while a snapshot
-progress check terminates `repeat find_eqn` on non-`FVar` rewrites.
+`MainGoal.subst` eliminates `FVar` equations globally across the telescope, while `progress`
+terminates `repeat find_eqn` on non-`FVar` rewrites.
 -/
 scoped elab "find_eqn" : tactic => do
   firstHyp fun h1 ty1 => do
@@ -102,18 +83,13 @@ scoped elab "find_eqn" : tactic => do
       let pf := mkAppN h1 #[X, h2]
       let some (_, lhs, rhs) := (← inferType pf).eq? | failure
       if ← isDefEq lhs rhs then failure
-      let g ← getMainGoal
-      let before ← goalSnapshot g
-      let uname ← g.withContext do return (← getLCtx).getUnusedName `heq
-      let (fv, g') ← g.withContext <| g.note uname pf
-      if lhs.isFVar || rhs.isFVar then
-        if let some g'' ← observing? (Lean.Meta.subst g' fv) then
-          replaceMainGoal [g'']; return
-      replaceMainGoal [g']
-      let id := mkIdent uname
-      unless ← tryCommit (evalTactic (← `(tactic| (rw [$id:ident] at *; try clear $id:ident)))) do
-        failure
-      if before == (← goalSnapshot (← getMainGoal)) then failure
+      progress do
+        let uname ← withMainContext do return (← getLCtx).getUnusedName `heq
+        let heq ← note pf uname
+        if lhs.isFVar || rhs.isFVar then
+          if ← tryCommit (subst heq) then return
+        let id := mkIdent uname
+        evalTactic (← `(tactic| (rw [$id:ident] at *; try clear $id:ident)))
 
 /-- Rocq `Auto.v` theorem `ceval_deterministic'`. -/
 theorem ceval_deterministic' (c : Com) (st st₁ st₂ : State)
@@ -187,33 +163,38 @@ private def matchGuard? (e : Expr) : MetaM (Option GuardKind) := do
   | `(@cond _ ?b _ _) => matchBoolCmp? b
   | _ => return none
 
-private def simpExcept (g : MVarId) (keep : FVarId) (hyps : Array Expr) (thms : Array Name) :
-    MetaM (List MVarId) := g.withContext do
-  let mut s : SimpTheorems := {}
-  for name in thms do s ← s.addConst name
-  for pf in hyps do s ← s.add (.fvar pf.fvarId!) #[] pf
-  let ctx ← Simp.mkContext (simpTheorems := #[s]) (congrTheorems := ← Meta.getSimpCongrTheorems)
-  let mut toSimp : Array FVarId := #[]
-  for d in ← getLCtx do
-    if !d.isImplementationDetail && d.fvarId != keep then toSimp := toSimp.push d.fvarId
-  let (res?, _) ← simpGoal g ctx #[← Simp.getSimprocs] (simplifyTarget := true)
-    (fvarIdsToSimp := toSimp)
-  return match res? with | none => [] | some (_, g') => [g']
+private def simpExcept (keep : Expr) (hyps : Array Expr) (thms : Array Name) : TacticM Unit :=
+  liftMetaTactic fun g => do
+    let mut s : SimpTheorems := {}
+    for name in thms do s ← s.addConst name
+    for pf in hyps do s ← s.add (.fvar pf.fvarId!) #[] pf
+    let ctx ← Simp.mkContext (simpTheorems := #[s]) (congrTheorems := ← Meta.getSimpCongrTheorems)
+    let mut toSimp : Array FVarId := #[]
+    for d in ← getLCtx do
+      if !d.isImplementationDetail && d.fvarId != keep.fvarId! then toSimp := toSimp.push d.fvarId
+    let (res?, _) ← simpGoal g ctx #[← Simp.getSimprocs] (simplifyTarget := true)
+      (fvarIdsToSimp := toSimp)
+    return match res? with | none => [] | some (_, g') => [g']
 
-private def destructGuard (g : MVarId) (gk : GuardKind) : MetaM (List MVarId) := g.withContext do
+private def destructGuard (gk : GuardKind) : TacticM Unit := withMainContext do
   let p := match gk with | .prop p => p | .bool p _ => p
-  let (sPos, sNeg) ← g.byCases p ((← getLCtx).getUnusedName `hbd)
+  let name := (← getLCtx).getUnusedName `hbd
   match gk with
   | .prop _ =>
-    return (← simpExcept sPos.mvarId sPos.fvarId #[.fvar sPos.fvarId] #[]) ++
-           (← simpExcept sNeg.mvarId sNeg.fvarId #[.fvar sNeg.fvarId] #[])
+    byCasesWith p (name := name)
+      (fun hPos => simpExcept hPos #[hPos] #[])
+      (fun hNeg => simpExcept hNeg #[hNeg] #[])
   | .bool _ iffPf =>
-    let go s thms mkPf := s.mvarId.withContext do
-      let (hbFv, g1) ← s.mvarId.note ((← getLCtx).getUnusedName `hb) (← mkPf)
-      (← simpExcept g1 s.fvarId #[.fvar hbFv] thms).mapM (·.tryClear hbFv)
-    return (← go sPos #[``Bool.cond_true] (mkAppM ``Iff.mpr #[iffPf, .fvar sPos.fvarId])) ++
-           (← go sNeg #[``Bool.cond_false, ``Bool.false_eq_true]
-             (mkAppM ``bool_false_of_iff_not #[iffPf, .fvar sNeg.fvarId]))
+    let go h thms mkPf : TacticM Unit := do
+      let hbName := (← getLCtx).getUnusedName `hb
+      withNote mkPf (name := hbName) fun hb => do
+        simpExcept h #[hb] thms
+        unless (← getUnsolvedGoals).isEmpty do
+          if ← hasHyp hb then discard <| tryClear hb
+    byCasesWith p (name := name)
+      (fun hPos => go hPos #[``Bool.cond_true] (mkAppM ``Iff.mpr #[iffPf, hPos]))
+      (fun hNeg => go hNeg #[``Bool.cond_false, ``Bool.false_eq_true]
+        (mkAppM ``bool_false_of_iff_not #[iffPf, hNeg]))
 
 /--
 Rocq original (`SearchTree.v`): `bdestruct_guard` splits a comparison conditional in the goal.
@@ -221,17 +202,15 @@ Under `/reducible`, `>` / `≥` normalize to `<` / `≤`, and `simpExcept` prese
 inequality hypothesis for `omega`.
 -/
 def bdestructGuard : TacticM Unit := withMainContext do
-  let g ← getMainGoal
-  for (sub, _) in subterms (← instantiateMVars (← g.getType)) do
-    if let some gk ← matchGuard? sub then replaceMainGoal (← destructGuard g gk); return
+  for (sub, _) in subterms (← getMainTarget) do
+    if let some gk ← matchGuard? sub then destructGuard gk; return
   throwError "bdestruct_guard: no comparison conditional in goal target"
 
 scoped elab "bdestruct_guard" : tactic => bdestructGuard
 scoped elab "bdestruct " t:term : tactic => withMainContext do
-  let g ← getMainGoal
   let e ← Term.elabTerm t none
-  if let some gk ← matchBoolCmp? e then replaceMainGoal (← destructGuard g gk)
-  else if let some p ← matchNatRel? e then replaceMainGoal (← destructGuard g (.prop p))
+  if let some gk ← matchBoolCmp? e then destructGuard gk
+  else if let some p ← matchNatRel? e then destructGuard (.prop p)
   else throwError "bdestruct: unsupported comparison{indentExpr e}"
 
 /--
@@ -240,35 +219,29 @@ Rocq original (`SearchTree.v`):
 Ltac bdall := repeat (simpl; bdestruct_guard; try lia; auto).
 ```
 -/
-partial def bdallStep (extra : Array Name := #[]) : TacticM Unit := do
-  let before ← goalSnapshot (← getMainGoal)
-  discard <| tryCommit <| evalTactic (← `(tactic|
-    simp only [Key, emptyTree, bound, lookup, insert, ForallT] at *))
+partial def bdallStep (extra : Array Name := #[]) : TacticM Unit := focus <| progress do
+  try_ (evalTactic (← `(tactic|
+    simp only [Key, emptyTree, bound, lookup, insert, ForallT] at *)))
   if (← getUnsolvedGoals).isEmpty then return
-  if ← tryCommit bdestructGuard then return
-  if ← tryCommit (evalTactic (← `(tactic| omega))) then return
-  let handled ← withMainContext do
-    let g ← getMainGoal
-    let appRule n : TacticM Bool := do replaceMainGoal (← g.apply (mkConst n)); return true
-    match (modulo := reducible) ← getMainTarget with
-    | `(True) => g.assign (mkConst ``True.intro); replaceMainGoal []; return true
-    | `(_ ∧ _) => appRule ``And.intro
-    | `(BST .E) => appRule ``BST.E
-    | `(BST (.T _ _ _ _)) => appRule ``BST.T
-    | _ => return false
-  if handled then return
-  if ← tryCommit (firstHyp fun h => fun
-      | `(expr/reducible| _ ∧ _) =>
-        liftMetaTactic fun g => return (← g.cases h.fvarId!).toList.map (·.mvarId)
-      | _ => failure) then return
-  for thm in extra do
-    if ← tryCommit (do
-        liftMetaTactic fun g => do g.apply (← mkConstWithFreshMVarLevels thm)
-        repeatAll (bdallStep extra)
-        unless (← getUnsolvedGoals).isEmpty do failure) then return
-  if ← tryCommit (evalTactic (← `(tactic| solve_by_elim))) then return
-  if ← tryCommit (evalTactic (← `(tactic| rfl))) then return
-  if before == (← goalSnapshot (← getMainGoal)) then throwError "bdall: no progress"
+  try_ <| first ([
+    bdestructGuard,
+    evalTactic (← `(tactic| omega)),
+    withMainContext do
+      match (modulo := reducible) ← getMainTarget with
+      | `(True) => exact (mkConst ``True.intro)
+      | `(_ ∧ _) => applyDecl ``And.intro
+      | `(BST .E) => applyDecl ``BST.E
+      | `(BST (.T _ _ _ _)) => applyDecl ``BST.T
+      | _ => failure,
+    firstHyp fun h => fun
+      | `(expr/reducible| _ ∧ _) => cases h
+      | _ => failure
+  ] ++ extra.toList.map (fun thm => solve1 do
+      applyDecl thm
+      repeatAll (bdallStep extra)) ++ [
+    evalTactic (← `(tactic| solve_by_elim)),
+    refl
+  ])
 
 scoped elab "bdall" : tactic => repeatAll (bdallStep #[])
 scoped elab "bdall" "[" ids:ident,* "]" : tactic => do

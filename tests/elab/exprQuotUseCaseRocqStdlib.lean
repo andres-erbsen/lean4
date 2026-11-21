@@ -28,54 +28,35 @@ private def simplification_K {α : Sort u} (x : α) (B : x = x → Sort v) (h : 
   fun _ => h
 
 section Tactics
-open Lean Meta Elab Tactic
-
-private def tryCommit (t : TacticM Unit) : TacticM Bool :=
-  Term.withoutTacticIncrementality true <| Term.withoutErrToSorry <| withoutRecover do
-    let s ← Tactic.saveState
-    Tactic.tryCatch (t *> pure true) fun _ => do
-      s.restore (restoreInfo := true); return false
-
-private partial def repeatAll (t : TacticM Unit) : TacticM Unit := do
-  let mut acc := #[]
-  for g in ← getUnsolvedGoals do
-    setGoals [g]
-    if ← tryCommit t then repeatAll t; acc := acc ++ (← getUnsolvedGoals)
-    else acc := acc.push g
-  setGoals acc.toList
-
-private def applyc (c : Name) : TacticM Unit :=
-  liftMetaTactic fun g => do withReducible <| g.apply (← mkConstWithFreshMVarLevels c)
+open Lean Meta Elab Tactic MainGoal
 
 /-! ## 1. `contradict H` (`[Not, Ne]`) -/
 
-private def ensureFalseTarget (g : MVarId) : MetaM MVarId := g.withContext do
-  if let `(False) := ← instantiateMVars (← g.getType) then return g
-  let [gF] ← g.apply (← mkConstWithFreshMVarLevels ``False.elim) | throwError "contradict: failed"
-  return gF
+private def ensureFalseTarget : TacticM Unit := do
+  if let `(False) ← getMainTarget then return
+  applyDecl ``False.elim
+  unless (← getUnsolvedGoals).length == 1 do throwError "contradict: failed"
 
-private def negPosCore (g : MVarId) (h : FVarId) : MetaM MVarId := do
-  let [gA] ← (← ensureFalseTarget g).apply (mkFVar h) | throwError "contradict: expected negation"
-  gA.clear h
+private def negPosCore (h : Expr) : TacticM Unit := do
+  ensureFalseTarget
+  apply h
+  unless (← getUnsolvedGoals).length == 1 do throwError "contradict: expected negation"
+  clear h
 
-private def posPosCore (g : MVarId) (h : FVarId) : MetaM MVarId := do
-  let A ← g.withContext do instantiateMVars (← h.getType)
-  let (_, gRev) ← (← ensureFalseTarget g).revert #[h]
-  gRev.withContext do
-    -- `[Not]` drops the `Prop` constraint on `Nat → False`, so check `isProp A` before folding.
-    if ← isProp A then
-      if let `(_ → False) := ← instantiateMVars (← gRev.getType) then
-        if let some gF ← observing? (gRev.replaceTargetDefEq (← `(expr| ¬ $A))) then return gF
-    return gRev
+private def posPosCore (h : Expr) : TacticM Unit := do
+  let A ← getHypType h
+  ensureFalseTarget
+  discard <| revert #[h]
+  -- `[Not]` drops the `Prop` constraint on `Nat → False`, so check `isProp A` before folding.
+  if ← withMainContext (isProp A) then
+    if let `(_ → False) ← getMainTarget then
+      try_ (change `(expr| ¬ $A) (check := false))
 
-private def saveNegCore (tac : MVarId → FVarId → MetaM MVarId)
-    (g : MVarId) (h : FVarId) : MetaM MVarId := do
-  let hName ← g.withContext do h.getUserName
-  let (x, g1) ← g.intro1
-  let g2 ← tac g1 h
-  g2.withContext do
-    unless (← getLCtx).contains x do throwError "contradict: premise depended on `{hName}`"
-    g2.rename x hName
+private def saveNegCore (tac : Expr → TacticM Unit) (h : Expr) (hName : Name) : TacticM Unit := do
+  let x ← intro
+  tac h
+  unless ← hasHyp x do throwError "contradict: premise depended on `{hName}`"
+  liftMetaTactic1 fun g => return some (← g.rename x.fvarId! hName)
 
 /--
 Rocq (`Corelib/Init/Tactics.v`):
@@ -85,23 +66,20 @@ Ltac contradict H := ...
 ```
 `` `(expr[Not, Ne]| ¬ _) `` unifies `¬ A`, `A → False`, and `a ≠ b` without duplicate arms.
 -/
-def contradictCore (hName : Name) : TacticM Unit := withMainContext do
+def contradictCore (hName : Name) : TacticM Unit := focus <| withMainContext do
   let some decl := (← getLCtx).findFromUserName? hName
     | throwError "contradict: unknown `{hName}`"
-  let h := decl.fvarId
-  let g ← getMainGoal
-  let isGoalNeg : Bool ← match ← instantiateMVars (← g.getType) with
+  let h := mkFVar decl.fvarId
+  let isGoalNeg : Bool ← match ← getMainTarget with
     | `(expr[Not, Ne]| ¬ _) => pure true
     | _ => pure false
-  match ← instantiateMVars (← h.getType) with
+  match ← getHypType h with
   | `(expr[Not, Ne]| ¬ _) =>
-    replaceMainGoal [← if isGoalNeg then saveNegCore negPosCore g h else negPosCore g h]
+    if isGoalNeg then saveNegCore negPosCore h decl.userName else negPosCore h
   | _ =>
-    if let some [] ← observing? (do
-        if (← g.cases h).isEmpty then return ([] : List MVarId) else failure) then
-      replaceMainGoal []
-    else
-      replaceMainGoal [← if isGoalNeg then saveNegCore posPosCore g h else posPosCore g h]
+    if ← tryCommit (do cases h; unless (← getUnsolvedGoals).isEmpty do failure) then
+      return
+    if isGoalNeg then saveNegCore posPosCore h decl.userName else posPosCore h
 
 scoped elab "contradict " h:ident : tactic => contradictCore h.getId
 
@@ -117,11 +95,9 @@ so `cases` never drops local definitions, while `/reducible` matches `abbrev`s.
 -/
 partial def destructAll (T : Expr) : TacticM Unit := focus <| withMainContext do
   for case (x, `(expr/reducible| $T), none) in ← localHypDecls do
-    let subgoals ← (← getMainGoal).cases x.fvarId!
-    let mut out := []
-    for sub in subgoals do
-      setGoals [sub.mvarId]; destructAll T; out := out ++ (← getUnsolvedGoals)
-    setGoals out; return
+    cases x
+    allGoals (destructAll T)
+    return
 
 scoped elab "destruct_all " t:term : tactic => withMainContext do
   destructAll (← Term.elabType t)
@@ -143,16 +119,13 @@ def simplSubtypeProjIn (e : Expr) : MetaM Expr := do
       return .continue
     | _ => return .continue)
 
-def simplSubtypeProj : TacticM Unit := liftMetaTactic1 fun g => g.withContext do
-  let mut g' := g
-  let t ← g.getType; let t' ← simplSubtypeProjIn t
-  if t' != t then g' ← g'.replaceTargetDefEq t'
-  for d in ← getLCtx do
-    if d.isImplementationDetail then continue
-    let ty' ← simplSubtypeProjIn d.type
-    if ty' != d.type then g' ← g'.replaceLocalDeclDefEq d.fvarId ty'
-  if g' == g then throwError "simpl_subtype_proj: no progress"
-  return some g'
+def simplSubtypeProj : TacticM Unit := progress <| withMainContext do
+  let t ← getMainTarget
+  let t' ← simplSubtypeProjIn t
+  if t' != t then change t' (check := false)
+  forHyp fun h ty => do
+    let ty' ← simplSubtypeProjIn ty
+    if ty' != ty then changeHyp h ty' (check := false)
 
 scoped elab "simpl_subtype_proj" : tactic => simplSubtypeProj
 
@@ -167,9 +140,10 @@ Ltac simpl_JMeq := repeat match goal with | [ H : @JMeq ?x ?X ?y ?Y |- _ ] => ..
 -/
 def simplOneHEq : TacticM Unit := firstHyp fun h => fun
   | `(expr/defeq| @HEq ?α ?x $α ?y) => do
-    let _ := (α, x, y); let g ← getMainGoal
-    let (_, g1) ← g.note (← h.fvarId!.getUserName) (← mkAppM ``eq_of_heq #[h])
-    replaceMainGoal [← g1.clear h.fvarId!]
+    let _ := (α, x, y)
+    let hName ← h.fvarId!.getUserName
+    discard <| note (mkAppM ``eq_of_heq #[h]) hName
+    clear h
   | _ => failure
 
 scoped elab "simpl_heqs" : tactic => repeatAll simplOneHEq
@@ -177,10 +151,9 @@ scoped elab "simpl_heqs" : tactic => repeatAll simplOneHEq
 /-! ## 5. `simplify_dep_elim` (`Program/Equality.v`) -/
 
 private def introInjectAndRevert : TacticM Unit := do
-  let (h, g1) ← (← getMainGoal).intro1
-  match ← g1.withContext (Meta.injection g1 h) with
-  | .solved => replaceMainGoal []
-  | .subgoal mvarId newEqs _ => replaceMainGoal [(← mvarId.revert newEqs).2]
+  let h ← intro
+  if let some newEqs ← injection h then
+    discard <| revert newEqs
 
 /--
 Rocq (`Program/Equality.v`):
@@ -196,28 +169,26 @@ def simplifyOneDepElim : TacticM Unit := withMainContext do
   match tgt with
   | `(expr/reducible| block _) => throwError "simplify_one_dep_elim: reached block"
   | `(expr/defeq| @HEq ?α ?x $α ?y → _) =>
-    let _ := (α, x, y); applyc ``simplification_heq
+    let _ := (α, x, y); applyDecl ``simplification_heq
   | `(expr/reducible| ∀ _ : (?t : _) = $t, _) =>
     let _ := t
     if !tgt.bindingBody!.hasLooseBVars then
-      let (h, g1) ← (← getMainGoal).intro1
-      replaceMainGoal [← g1.clear h]
-    else applyc ``simplification_K
+      let h ← intro
+      clear h
+    else applyDecl ``simplification_K
   | `(expr/reducible| @Sigma.mk _ _ _ _ = @Sigma.mk _ _ _ _ → _)
   | `(expr/reducible| @PSigma.mk _ _ _ _ = @PSigma.mk _ _ _ _ → _) => introInjectAndRevert
   | `(expr/reducible| (?x : _) = (?y : _) → _) =>
     let trySubst : TacticM Unit := do
       unless (x.isFVar && !y.hasAnyFVar (· == x.fvarId!)) ||
           (y.isFVar && !x.hasAnyFVar (· == y.fvarId!)) do failure
-      let (h, g1) ← (← getMainGoal).intro1
-      replaceMainGoal [← g1.withContext <| Meta.subst g1 h]
+      let h ← intro
+      subst h
     let tryDiscrim : TacticM Unit := do
-      let (_, g1) ← (← getMainGoal).intro1
-      unless ← g1.contradictionCore { emptyType := false } do failure
-      replaceMainGoal []
-    trySubst <|> introInjectAndRevert <|> tryDiscrim <|>
-      liftMetaTactic1 fun g => return some (← g.intro1).2
-  | `(expr/reducible| ∀ _, _) => liftMetaTactic1 fun g => return some (← g.intro1).2
+      let _ ← intro
+      contradiction { emptyType := false }
+    first [trySubst, introInjectAndRevert, tryDiscrim, discard intro]
+  | `(expr/reducible| ∀ _, _) => discard intro
   | _ => throwError "simplify_one_dep_elim: no match"
 
 scoped elab "simplify_dep_elim" : tactic => repeatAll simplifyOneDepElim

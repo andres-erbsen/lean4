@@ -17,19 +17,7 @@ combinators (`Tactic.whileGoals`, `Tactic.andThenSubgoals`):
 namespace ExprQuotUseCaseStdpp
 
 section Tactics
-open Lean Meta Elab Tactic
-
-private def tryCommit (t : TacticM Unit) : TacticM Bool :=
-  Term.withoutTacticIncrementality true <| Term.withoutErrToSorry <| withoutRecover do
-    let s ← Tactic.saveState
-    Tactic.tryCatch (t *> pure true) fun _ => do
-      s.restore (restoreInfo := true); return false
-
-private def applyc (c : Name) : TacticM Unit :=
-  liftMetaTactic fun g => do withReducible <| g.apply (← mkConstWithFreshMVarLevels c)
-
-private def casesHyp (h : Expr) : TacticM Unit :=
-  liftMetaTactic fun g => return (← g.cases h.fvarId!).toList.map (·.mvarId)
+open Lean Meta Elab Tactic MainGoal
 
 /-! ## 1. `fast_done` -/
 
@@ -39,94 +27,83 @@ Rocq (`stdpp/theories/tactics.v`):
 Ltac fast_done :=
   solve [ eassumption | symmetry; eassumption | apply not_symmetry; eassumption | reflexivity ].
 ```
-Uses `MVarId.assumptionCore` so caller metavariables (e.g. existential witnesses) unify across
-`withNewMCtxDepth`, and tries `refl`/`applyRfl`/`hrefl` last.
+Uses `MainGoal.assumption` so caller metavariables (e.g. existential witnesses) unify across
+`withNewMCtxDepth`, and tries `MainGoal.refl` last.
 -/
-def fastDoneCore : TacticM Unit := focus <| withMainContext do
-  let g ← getMainGoal
+def fastDoneCore : TacticM Unit := solve1 do
+  if ← tryCommit assumption then return
   let tgt ← getMainTarget
-  let hyps ← localHypTypes (reverse := true)
-  let close (pf : Expr) : TacticM Unit := do g.assign pf; replaceMainGoal []
-  if ← g.assumptionCore then replaceMainGoal []; return
-  if let `(expr/reducible| True) := tgt then close (mkConst ``True.intro); return
+  if let `(expr/reducible| True) := tgt then exact (mkConst ``True.intro); return
+  let hyps ← getMainHyps
   match (modulo := reducible) tgt with
   | `(_ = _) =>
     for (h, _) in hyps do
-      if ← tryCommit (do if (← g.apply (← mkEqSymm h)).isEmpty then replaceMainGoal [] else failure)
-      then return
+      if ← tryCommit (solve1 (apply (mkEqSymm h))) then return
   | `(?lhs ≠ ?rhs) =>
     for case (h, `(expr/reducible| $rhs ≠ $lhs)) in hyps do
-      if ← tryCommit (close (← mkAppM ``Ne.symm #[h])) then return
+      if ← tryCommit (exact (mkAppM ``Ne.symm #[h])) then return
   | `(?P ↔ ?Q) =>
     for case (h, `(expr/reducible| $Q ↔ $P)) in hyps do
-      if ← tryCommit (close (← mkAppM ``Iff.symm #[h])) then return
+      if ← tryCommit (exact (mkAppM ``Iff.symm #[h])) then return
   | _ => pure ()
-  for case (h, `(expr/reducible| False)) in hyps do close (← mkFalseElim tgt h); return
+  for case (h, `(expr/reducible| False)) in hyps do exfalsoWith h; return
   for case (h, `(expr/reducible| ?x ≠ $x)) in hyps do
-    if ← tryCommit (close (← mkFalseElim tgt (mkApp h (← mkEqRefl x)))) then return
+    if ← tryCommit (exfalsoWith (mkApp h <$> mkEqRefl x)) then return
   for case (h1, `(expr/reducible| ¬ ?P)) in hyps do
     for case (h2, `(expr/reducible| $P)) in hyps do
       if h1 != h2 then
-        if ← tryCommit (close (← mkFalseElim tgt (mkApp h1 h2))) then return
-  if ← tryCommit (liftMetaFinishingTactic fun m => m.refl <|> m.applyRfl <|> m.hrefl) then
-    return
+        if ← tryCommit (absurd h2 h1) then return
+  if ← tryCommit refl then return
   throwError "fast_done: could not solve goal"
 
 scoped elab "fast_done" : tactic => fastDoneCore
 
 /-! ## 2. `simplify_eq` -/
 
-private def simplifyEqStep (forbidden : FVarIdSet) :
-    TacticM (Option FVarIdSet) := withMainContext do
-  let g ← getMainGoal
-  let tgt ← getMainTarget
-  let excluded := forbidden.toList.map mkFVar
-  let passNe (h ty : Expr) : TacticM FVarIdSet := do
+private def simplifyEqStep (forbidden : List Expr) :
+    TacticM (Option (List Expr)) := withMainContext do
+  let passNe (h ty : Expr) : TacticM (List Expr) := do
     let `(expr/reducible| ?lhs ≠ ?rhs) := ty | failure
-    let mEq ← mkFreshExprSyntheticOpaqueMVar (← mkEq lhs rhs)
-    let oldGoals ← getGoals
-    let ok ← tryCommit do
-      setGoals [mEq.mvarId!]; fastDoneCore
-      unless (← getUnsolvedGoals).isEmpty do failure
-    setGoals oldGoals
-    unless ok do failure
-    g.assign (← mkFalseElim tgt (mkApp h mEq)); replaceMainGoal []; return forbidden
-  let passRefl (h ty : Expr) : TacticM FVarIdSet := do
+    let mEq ← proveBy (mkEq lhs rhs) fastDoneCore
+    exfalsoWith (mkApp h mEq)
+    return forbidden
+  let passRefl (h ty : Expr) : TacticM (List Expr) := do
     let `(expr/reducible| ?x = $x) := ty | failure
-    let _ := x; replaceMainGoal [← g.clear h.fvarId!]; return forbidden
-  let passSubst (h ty : Expr) : TacticM FVarIdSet := do
+    let _ := x; clear h; return forbidden
+  let passSubst (h ty : Expr) : TacticM (List Expr) := do
     let `(expr/reducible| ?lhs = ?rhs) := ty | failure
-    let tryDir (v other : Expr) (symm : Bool) : TacticM FVarIdSet := do
-      unless v.isFVar do failure
-      if ← exprDependsOn other v.fvarId! then failure
-      replaceMainGoal [(← Meta.substCore g h.fvarId! (symm := symm)).2]; return forbidden
-    tryDir lhs rhs false <|> tryDir rhs lhs true
-  let passCtor (h ty : Expr) : TacticM FVarIdSet := do
+    let tryDir (v other : Expr) (symm : Bool) : TacticM (List Expr) := do
+      let .fvar fv := v.consumeMData | failure
+      if ← exprDependsOn other fv then failure
+      discard <| substEq h (symm? := some symm)
+      return forbidden
+    first [tryDir lhs rhs false, tryDir rhs lhs true]
+  let passCtor (h ty : Expr) : TacticM (List Expr) := do
     let `(expr/reducible| ?lhs = ?rhs) := ty | failure
     if lhs.isRawNatLit && rhs.isRawNatLit then
-      if lhs != rhs && (← g.contradictionCore { useDecide := true, emptyType := false }) then
-        replaceMainGoal []; return forbidden
+      if lhs != rhs then
+        contradiction { useDecide := true, emptyType := false }
+        return forbidden
       failure
     let some lCtor ← isConstructorApp'? lhs | failure
     let some rCtor ← isConstructorApp'? rhs | failure
     if lCtor.name != rCtor.name then
-      if ← g.contradictionCore { useDecide := false, emptyType := false } then
-        replaceMainGoal []; return forbidden
-    match ← Meta.injection g h.fvarId! with
-    | .solved => replaceMainGoal []; return forbidden
-    | .subgoal g' newEqs _ =>
-      let keep ← g'.withContext (return (← getLCtx).contains h.fvarId!)
+      if ← tryCommit (contradiction { useDecide := false, emptyType := false }) then
+        return forbidden
+    match ← injection h with
+    | none => return forbidden
+    | some newEqs =>
+      let keep ← hasHyp h
       if newEqs.isEmpty && keep then failure
-      replaceMainGoal [g']
-      return if keep then forbidden.insert h.fvarId! else forbidden
-  let passShared (h1 ty1 : Expr) : TacticM FVarIdSet := do
+      return if keep then h :: forbidden else forbidden
+  let passShared (h1 ty1 : Expr) : TacticM (List Expr) := do
     let `(expr/reducible| ?lhs1 = ?rhs1) := ty1 | failure
     let (o, flip1) ← match (← isConstructorApp'? lhs1).isSome,
         (← isConstructorApp'? rhs1).isSome with
       | false, true => pure (lhs1, false)
       | true, false => pure (rhs1, true)
       | _, _ => failure
-    firstHyp (except := h1 :: excluded) fun h2 ty2 => do
+    firstHyp (except := h1 :: forbidden) fun h2 ty2 => do
       let flip2 ← match (modulo := reducible) ty2 with
         | `($o = ?r) =>
           if (← isConstructorApp'? r).isSome then pure false else failure
@@ -135,13 +112,10 @@ private def simplifyEqStep (forbidden : FVarIdSet) :
         | _ => failure
       let h1' ← if flip1 then pure h1 else mkEqSymm h1
       let h2' ← if flip2 then mkEqSymm h2 else pure h2
-      let (_, g') ← g.note ((← getLCtx).getUnusedName `Heq) (← mkEqTrans h1' h2')
-      let g'' ← g'.tryClear h2.fvarId!
-      replaceMainGoal [g'']
-      return if ← g''.withContext (return (← getLCtx).contains h2.fvarId!) then
-        forbidden.insert h2.fvarId! else forbidden
+      discard <| note (mkEqTrans h1' h2') `Heq
+      return if ← tryClear h2 then forbidden else h2 :: forbidden
   for pass in [passNe, passRefl, passSubst, passCtor, passShared] do
-    if let some res ← firstHyp? (except := excluded) pass then return some res
+    if let some res ← firstHyp? (except := forbidden) pass then return some res
   return none
 
 /--
@@ -151,11 +125,12 @@ Tactic Notation "simplify_eq" := repeat match goal with
   | H : _ ≠ _ |- _ => by case H | H : ?x = _ |- _ => subst x | H : _ = _ |- _ => discriminate H
   | H : ?f _ = ?f _ |- _ => progress injection H as H | ... (* up to 6 args *) ... end.
 ```
-Matches `(expr/reducible| ?lhs = ?rhs)` once with `isConstructorApp'?` + `Meta.injection` instead
-of per-arity `?f _ = ?f _` clauses (which miss nullary, multi-arg, and dependent constructors).
+Matches `(expr/reducible| ?lhs = ?rhs)` once with `isConstructorApp'?` + `MainGoal.injection`
+instead of per-arity `?f _ = ?f _` clauses (which miss nullary, multi-arg, and dependent
+constructors).
 -/
 def simplifyEqCore (requireProgress : Bool := false) : TacticM Unit := do
-  let mut forbidden : FVarIdSet := {}
+  let mut forbidden : List Expr := []
   let mut progressed := false
   while !(← getUnsolvedGoals).isEmpty do
     let some forbidden' ← simplifyEqStep forbidden | break
@@ -179,7 +154,7 @@ the `propext` equality across `ctx.binders` via `funext` + `congrArg` and `ctx.f
 def forallAndStep : TacticM Unit :=
   firstHyp fun h ty => do
     for case (`(expr/reducible| ∀ x, ?P x ∧ ?Q x), ctx) in subtermsUnderBinders ty do
-      unless ← ctx.binders.allM (fun fv => return !(← fv.fvarId!.getDecl).isLet) do continue
+      unless ← ctx.binders.allM (fun fv => return !(← getFVarLocalDecl fv).isLet) do continue
       let mut fnEq ← mkAppM ``propext #[← mkAppOptM ``forall_and #[none, P, Q]]
       let some (_, _, rhs) := (← inferType fnEq).eq? | failure
       for bv in ctx.binders.reverse do
@@ -194,53 +169,52 @@ def forallAndStep : TacticM Unit :=
       let proof ← mkCongrArg ctxFn fnEq
       let tyNew := ctx.fill rhs
       unless ← isDefEq (← inferType proof) (← mkEq ty tyNew) do continue
-      if ← tryCommit (liftMetaTactic1 fun g =>
-          return some (← g.replaceLocalDecl h.fvarId! tyNew proof).mvarId) then return
+      if ← tryCommit (discard <| replaceHyp h (mkEqMP proof h) tyNew) then return
     failure
 
 scoped elab "forall_and_step" : tactic => forallAndStep
 
 /-! ## 4. `naive_solver` (`whileGoals` + Witness-Guarded `andThenSubgoals`) -/
 
-private partial def oposeInstantiate (h term ty : Expr) (subgoals : Array MVarId) :
+private partial def oposeInstantiate (hfv : FVarId) (term ty : Expr) (subgoals : Array MVarId) :
     MetaM (Expr × Array MVarId) := do
   match ← whnfR ty with
   | .forallE _ d b _ =>
     if !b.hasLooseBVar 0 && (← isProp d) then
       let m ← mkFreshExprSyntheticOpaqueMVar d
-      oposeInstantiate h (mkApp term m) b (subgoals.push m.mvarId!)
+      oposeInstantiate hfv (mkApp term m) b (subgoals.push m.mvarId!)
     else
-      let ev ← mkFreshExprMVarAt ((← getLCtx).erase h.fvarId!) (← getLocalInstances) d
-      oposeInstantiate h (mkApp term ev) (b.instantiate1 ev) subgoals
+      let ev ← mkFreshExprMVarAt ((← getLCtx).erase hfv) (← getLocalInstances) d
+      oposeInstantiate hfv (mkApp term ev) (b.instantiate1 ev) subgoals
   | _ => return (term, subgoals)
 
 private def naiveDetStep (tac : TacticM Unit) : TacticM Unit := withMainContext do
   if ← tryCommit fastDoneCore then return
   let tgt ← getMainTarget
   match (modulo := reducible) tgt with
-  | `(∀ _, _) => liftMetaTactic1 fun g => return some (← g.intro1).2; return
-  | `(_ ↔ _) => applyc ``Iff.intro; return
+  | `(∀ _, _) => discard <| intro; return
+  | `(_ ↔ _) => constructor; return
   | _ => pure ()
-  let hyps ← localHypTypes (reverse := true)
+  let hyps ← getMainHyps
   for (h, ty) in hyps do
     match (modulo := reducible) ty with
     | `(False) | `(Option.isSome none = true)
     | `(_ ∧ _) | `(Exists _) | `(_ ↔ _) =>
-      casesHyp h; return
+      cases h; return
     | _ => pure ()
   if (← firstHyp? fun h1 => fun
       | `(expr/reducible| ∀ _ : (?P : Prop), _) =>
         firstHyp (except := [h1]) fun h2 => fun
           | `(expr/reducible| $P) => do
-            let g ← getMainGoal
-            let (_, g') ← g.note (← h1.fvarId!.getUserName) (mkApp h1 h2)
-            replaceMainGoal [← g'.clear h1.fvarId!]
+            let decl ← getFVarLocalDecl h1
+            discard <| note (mkApp h1 h2) decl.userName
+            clear h1
           | _ => failure
       | _ => failure).isSome then return
   if ← tryCommit (simplifyEqCore (requireProgress := true)) then return
-  if let `(expr/reducible| _ ∧ _) := tgt then applyc ``And.intro; return
-  for case (h, `(expr/reducible| _ ∨ _)) in hyps do casesHyp h; return
-  if ← tryCommit (do tac; unless (← getUnsolvedGoals).isEmpty do failure) then return
+  if let `(expr/reducible| _ ∧ _) := tgt then constructor; return
+  for case (h, `(expr/reducible| _ ∨ _)) in hyps do cases h; return
+  if ← tryCommit (solve1 tac) then return
   throwError "naiveDetStep: no progress"
 
 private partial def naiveGo (tac : TacticM Unit) (n : Nat) : TacticM Unit :=
@@ -251,25 +225,29 @@ private partial def naiveGo (tac : TacticM Unit) (n : Nat) : TacticM Unit :=
       let `(expr/reducible| Exists _) := tgt | failure
       -- `Exists.intro` produces `[P ?w, ?w]`; if solving `P ?w` assigns `?w`,
       -- `andThenSubgoals` skips `?w`, otherwise `throwError` rejects witness leakage.
-      andThenSubgoals (applyc ``Exists.intro) (naiveGo tac n)
+      andThenSubgoals (applyDecl ``Exists.intro) (naiveGo tac n)
         (throwError "naive_solver: unresolved existential witness")
     let tryOr : TacticM Unit := do
       let `(expr/reducible| _ ∨ _) := tgt | failure
-      (applyc ``Or.inl *> naiveGo tac n) <|> (applyc ``Or.inr *> naiveGo tac n)
+      first [left *> naiveGo tac n, right *> naiveGo tac n]
     let applyHyp : TacticM Unit := do
       let n' + 1 := n | throwError "naive_solver: out of fuel"
       firstHyp fun h ty => do
         let `(expr/reducible| ∀ _, _) := ty | failure
         unless ← isProp ty do failure
-        if (← h.fvarId!.hasForwardDeps) || (← exprDependsOn tgt h.fvarId!) then failure
-        let tryEApply := liftMetaTactic fun g => g.withContext do
-          (← g.apply h).mapM (·.tryClear h.fvarId!)
-        let tryOPose := liftMetaTactic fun g => g.withContext do
-          let (instTerm, prems) ← oposeInstantiate h h ty #[]
-          let (_, g') ← g.note ((← getLCtx).getUnusedName `H) instTerm
-          return prems.toList ++ [← g'.tryClear h.fvarId!]
-        (tryEApply <|> tryOPose) *> naiveGo tac n'
-    tryExists <|> tryOr <|> applyHyp
+        let .fvar hfv := h.consumeMData | failure
+        if (← hfv.hasForwardDeps) || (← exprDependsOn tgt hfv) then failure
+        let tryEApply : TacticM Unit := do
+          apply h
+          allGoals (discard <| tryClear h)
+        let tryOPose : TacticM Unit := do
+          let (instTerm, prems) ← oposeInstantiate hfv h ty #[]
+          discard <| note instTerm `H
+          discard <| tryClear h
+          setGoals (prems.toList ++ (← getUnsolvedGoals))
+        first [tryEApply, tryOPose]
+        naiveGo tac n'
+    first [tryExists, tryOr, applyHyp]
 
 /--
 Rocq (`stdpp/theories/tactics.v`):
@@ -279,7 +257,7 @@ Tactic Notation "naive_solver" tactic(tac) :=
 ```
 Combines `forallAndStep` with iterative deepening (`n = 1..6`) over `whileGoals` `naiveGo`.
 -/
-def naiveSolverCore (tac : TacticM Unit := failure) : TacticM Unit := focus do
+def naiveSolverCore (tac : TacticM Unit := failure) : TacticM Unit := solve1 do
   let origGoal ← getMainGoal
   evalTactic (← `(tactic| try unfold Not at *))
   evalTactic (← `(tactic| try simp only [iff_iff_implies_and_implies] at *))

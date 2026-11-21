@@ -44,20 +44,36 @@ semantics, and porting idioms, see [expr_quot.md](expr_quot.md).
   `#check_pattern` command elaborator (`elabCheckPattern`), isolated above `Lean.Elab.Command`,
   `Lean.Elab.ExprQuot`, and `Lean.Meta.ExprPattern` so `Lean.Elab.BuiltinCommand` has no
   `ExprQuot` dependency while `#check_pattern` retains full `/sym` `DiscrTree` key inspection.
-- **`Lean.Elab.Tactic.Basic` & `Lean.Elab.Tactic.FirstHyp`** (`src/Lean/Elab/Tactic/Basic.lean`,
-  `FirstHyp.lean`):
-  `import Lean.Meta.ExprPatternCore` (`SymM`-free); `TacticM` goal-loop combinators
-  (`whileGoals`, `andThenSubgoals`) and backtracking hypothesis search (`firstHyp?`, `firstHyp`)
-  with atomic `SavedState` rollback, `firstHypInnerError?`, and `sorry`/info-tree hygiene.
-- **`Lean.Elab.Tactic.Grind.Basic` & `Sym`** (`src/Lean/Elab/Tactic/Grind/Basic.lean`, `Sym.lean`):
-  `GrindTacticM` goal management (`getMainGoal`, `replaceMainGoal` skipping assigned/inconsistent
-  goals; `tryCatch` vs. backtracking `tryCatchRestore`), low-priority
-  `{m} [MonadLiftT GrindTacticM m] : Meta.MonadSym m` instance, `Grind.whileGoals`,
-  `Grind.andThenSubgoals`, `Grind.firstHyp?`/`firstHyp`, programmatic `Sym` tactic helpers
-  (`getMainTarget`, `headBetaMainGoal`, `intro1`, `getOrCreateBackwardRule`,
-  `getOrCreateBackwardRuleFromTerm`, `applyBackwardRule`, `applyDecl`, `refl?`, `assumption?`),
-  and keyed persistent `simpGoal`/`simpMainGoal`.
+- **`Lean.Elab.Tactic.Goals`, `FirstHyp`, & `MainGoal`** (`src/Lean/Elab/Tactic/Goals.lean`,
+  `FirstHyp.lean`, `MainGoal.lean`, `BuiltinTactic.lean`):
+  `MonadGoals` capability class (`mvarId`, `getUnsolvedGoals`, `setGoals`, `tryAtomic`),
+  `AttemptFailure`, `ExprArg`, `commitTacticIfNoEx`, `findStaleFVar?`, `checkedAssignMain`,
+  generic `MainGoal` goal-list and hypothesis tacticals (`tryCommit?`, `tryCommit`, `try_`, `first`,
+  `solve1`, `progress`, `allGoals`, `anyGoals`, `dispatch`, `andThenSubgoals`, `whileGoals`,
+  `repeatAll`, `onGoal`, `firstHyp?`, `firstHyp`, `forHyp`, `getMainHyps`, `hasHyp`, `getHypType`;
+  with `whileGoals`, `andThenSubgoals`, `firstHyp?`, `firstHyp` re-exported in `Lean.Elab.Tactic`),
+  and concrete `Tactic.MainGoal` primitives (`exact`, `refine`, `apply`, `applyDecl`, `intro*`,
+  `withIntro*`, `revert`, `note`, `withNote`, `proveBy`, `clear`, `tryClear`, `replaceHyp`,
+  `cases`, `casesWith`, `subst*`, `injection`, `change*`, `replaceTargetEq`, `rwTarget`, `rwHyp`,
+  `refl`, `assumption`, `contradiction`, `exfalso*`, `absurd`, `byCases*`, `symm*`,
+  `simpMainGoal`, `constructor`, `left`, `right`), reused by seven extract-and-call core built-ins
+  in `BuiltinTactic.lean`.
+- **`Lean.Elab.Tactic.Grind.Basic`, `Sym`, `MainGoal`, `Rewrite`, `DSimp`, & `BuiltinTactic`**
+  (`src/Lean/Elab/Tactic/Grind/*.lean`):
+  `GrindTacticM` goal management (`getMainGoal`, `replaceMainGoal`, `commitGrindIfNoEx`,
+  `MonadGoals GrindTacticM Goal`), low-priority `MonadSym` and `ExprArg GrindTacticM (Sym.SymM Expr)`
+  instances, `reshareSubgoal`, re-export of all `MonadGoals` tacticals into `Grind.MainGoal` (and
+  the four PR #2 combinators into `Grind`), guarded hole-free append-only lifter
+  (`liftMetaTacticAux`, `liftMetaTactic`, `liftMetaFinishingTactic`), and `Grind.MainGoal` /
+  `Grind` primitives (`intro*`, `withIntro*`, `byContra`, `withByContra`, `internalize*`, `exact`,
+  `refl`, `refl?`, `assumption`, `assumption?`, `refine`, `apply`, `applyDecl`, `applyBackwardRule`,
+  `note`, `withNote`, `proveBy`, `change`, `replaceTargetEq`, `exfalso*`, `absurd`, `rwTarget`,
+  `tryTrivialClose`, `dsimpMainGoal`, `simpMainGoal`, `simpGoal`, `finish`, `headBetaMainGoal`,
+  `getMainTarget`).
 - **Parser, Elaborator, `Sym`, Config, and Diagnostics Hooks**:
+  - `src/Lean/Parser/Extension.lean`, `Elab/Util.lean`, `Elab/Tactic/Injection.lean`:
+    `isRegisteredSyntaxNodeKind`, `isParserConst`, `isValidSyntaxNodeKind` (stage0 parser-const
+    fallback), and `syntaxNodeKindOfAttrParam` registered-first resolution.
   - `src/Lean/Parser/Term.lean`, `Do.lean`, `Command.lean`: `exprQuot`, `exprQuotRel`,
     `matchModulo`, `doMatchModulo`, `doForCaseDecl`, `doForProofCaseDecl`, `checkPattern`,
     internal node kinds `exprQuotHoleApp` and `exprQuotPatSlot`.
@@ -774,7 +790,7 @@ would cause subtle soundness and backtracking bugs.
 
 ## ADR-013: Focused Programmatic Goal Combinators over Ad-Hoc Surface Tactic Wrappers
 
-**Status:** Accepted
+**Status:** Superseded by ADR-015 (which replaces the duplicated `Tactic` / `Grind` implementations with generic `MonadGoals` tacticals and moves `headBetaMainGoal` out of `whileGoals`).
 
 **Context:**
 Multi-step goal automation written with `` `(expr[rel]| ...) `` and `firstHyp` frequently needs
@@ -817,7 +833,7 @@ already assigned fails unnecessarily.
 
 ## ADR-014: Programmatic `GrindTacticM` Helpers, Keyed `Sym.Simp.State` Persistence, and Opt-In `simpExistsEq`
 
-**Status:** Accepted
+**Status:** Accepted (amended by ADR-015 and ADR-018: `intro1` replaced by `Grind.MainGoal.intro` returning `Expr`; `firstHypInnerError?` replaced by `extractInnerError?`; `Grind.MainGoal` adds guarded `MetaM`-backed primitives)
 
 **Context:**
 Writing symbolic executors and custom `sym =>` tactics in `GrindTacticM` previously required
@@ -870,3 +886,216 @@ had no built-in way to eliminate equality-pinned existentials (`∃ x, x = a' �
   `declare_core_config_elab`, and report informative `firstHyp` errors without `InfoTree` leaks.
 - Programmatic `simpGoal`/`simpMainGoal` callers passing `cacheKey? := some k` are responsible for
   choosing distinct non-`.anonymous`, non-variant keys for distinct `(methods, config)` pairs.
+
+---
+
+## ADR-015: Hybrid `MonadGoals` Tacticals and Mirrored Concrete `MainGoal` Primitives
+
+**Status:** Accepted (supersedes ADR-013's duplicated combinators; amends ADR-014)
+
+**Context:**
+Downstream tactic ports and showcases repeatedly reinvented `tryCommit`, `repeatAll`, `allGoals`,
+`progress`, and manual `getMainGoal`/`replaceMainGoal`/`fvarId!`/`.withContext` boilerplate. Meanwhile,
+ADR-013's duplicated `Tactic` and `Grind` copies of `whileGoals`, `andThenSubgoals`, and `firstHyp`
+had already drifted across `restoreInfo`, error extraction, and sibling-goal focus (e.g.
+`Tactic.tryCatchRestore` omits `restoreInfo` while `Grind.tryCatchRestore` restores it). Conversely,
+making *all* goal-mutating primitives generic over a typeclass prevents `GrindTacticM` from exposing
+`Sym`-native signatures (`internalize`, `BackwardRule`, `dsimpMainGoal`) without causing `"Ambiguous
+term"` errors when both namespaces are open, and a lowest-common-denominator `stepMain` using
+`Sym.preprocessMVar` would re-share every local hypothesis on every step.
+
+**Decision:**
+- **Hybrid split**: share control-flow tacticals and hypothesis iteration over a small 4-method
+  capability class `MonadGoals (m : Type → Type) (γ : outParam Type)` in
+  `src/Lean/Elab/Tactic/Goals.lean` (`mvarId`, `getUnsolvedGoals`, `setGoals`, `tryAtomic`), with
+  instances for `TacticM` (`γ := MVarId`) and `GrindTacticM` (`γ := Meta.Grind.Goal`, in
+  `Grind/Basic.lean`).
+- **Generic tacticals** (`Goals.lean` & `FirstHyp.lean`, `@[specialize]`): `tryCommit?`,
+  `tryCommit`, `try_`, `first`, `solve1`, `progress`, `allGoals`, `anyGoals`, `dispatch`,
+  `andThenSubgoals`, `whileGoals`, `repeatAll`, `onGoal`, `firstHyp?`, `firstHyp`, `forHyp`,
+  `getMainHyps`, `hasHyp`, `getHypType`.
+  - `tryAtomic` implements the `firstHypCore` recipe (`withoutTacticIncrementality true`,
+    `withoutErrToSorry`, `withoutRecover`, non-backtracking `tryCatch`, `extractInnerError?`,
+    `s.restore (restoreInfo := true)`).
+  - Focusing tacticals (`solve1`, `allGoals`, `dispatch`, `andThenSubgoals`, `whileGoals`,
+    `forHyp`, `onGoal`) enter the focused goal's context via `withGoalCtx` and restore
+    outer/remaining goals on exception via `[MonadFinally m]`.
+- **Update PR #2's unreleased API**: remove `headBeta` from `whileGoals` (callers invoke
+  `headBetaMainGoal` explicitly) and replace `Grind.intro1 : FVarId × Goal` with
+  `Grind.MainGoal.intro : Expr` (and `introN`, `intros`), preserving `refl?`/`assumption?` and
+  re-exporting PR #2's 4 combinators (`firstHyp`, `firstHyp?`, `whileGoals`, `andThenSubgoals`)
+  in `Lean.Elab.Tactic` and `Lean.Elab.Tactic.Grind`.
+- **Mirrored concrete primitives**: keep goal-creating/transforming/closing primitives concrete in
+  `Lean.Elab.Tactic.MainGoal` (`MainGoal.lean`) and `Lean.Elab.Tactic.Grind.MainGoal`
+  (`Grind/MainGoal.lean`, `Grind/Sym.lean`, `Grind/Rewrite.lean`, `Grind/DSimp.lean`,
+  `Grind/BuiltinTactic.lean`), wrapping every primitive atomically in `commitTacticIfNoEx` /
+  `commitGrindIfNoEx` (non-backtracking `tryCatch` + `restore (restoreInfo := true)`, preserving
+  `Core.getMessageLog` on `abortTacticExceptionId`).
+
+**Alternatives Considered:**
+1. *All-concrete duplication*: avoids `MonadGoals`, but leaves ~150 lines of tacticals duplicated
+   across `Tactic` and `Grind` where bug fixes already drifted twice.
+2. *Fully generic `MonadMainGoal` primitives*: collides ambiguously with any `Sym`-native overload
+   when both namespaces are open and forces expensive full-context `Sym.preprocessMVar` in steps
+   that only touch the target.
+
+**Consequences & Trade-offs:**
+- One implementation of goal-list control flow and atomic rollback shared across `TacticM` and
+  `GrindTacticM`, with per-monad primitives resolved cleanly by type when both namespaces are open.
+- Seven simple core built-ins (`assumption`, `contradiction`, `revert`, `clear`, `substVars`,
+  `left`, `right` in `BuiltinTactic.lean`) and `Grind` elaborators (`evalFinish`, `evalSymDSimp`,
+  `evalSymInternalize*`, `evalSymByContra`) delegate directly to the new primitives.
+
+---
+
+## ADR-016: Opt-In `MainGoal` Sub-Namespaces and Stage0 `isValidSyntaxNodeKind` Guard (T0)
+
+**Status:** Accepted
+
+**Context:**
+An initial prototype placed all goal-implicit primitives directly in flat `Lean.Elab.Tactic` and
+`Lean.Elab.Tactic.Grind` (marking `Meta` collisions `protected`). Independent frontier review
+identified two systemic hazards:
+1. **Attribute-key capture under stage0 and resolved name collisions**: under `stage0`,
+   `Parser.isValidSyntaxNodeKind` (`src/Lean/Parser/Extension.lean`) accepted any constant via
+   `env.contains k` (ignoring `protected`), while `Elab.syntaxNodeKindOfAttrParam`
+   (`src/Lean/Elab/Util.lean`) searched `currNamespace` before `defaultParserNamespace`. Thus any
+   non-parser definition inside `Lean.Elab.Tactic` (or double-backtick `` ``exact `` / `` ``change ``
+   / `` ``first `` under `open Parser.Tactic`) could silently capture `@[builtin_tactic ...]` keys.
+2. **Core/downstream shadowing and Mathlib conflict**: ~130 `namespace Lean.Elab.Tactic*` blocks in
+   core silently shadow `Lean.Meta.*` / `Lean.Meta.Grind.*` on non-`protected` flat additions, and
+   `Lean.Elab.Tactic.allGoals` directly clashes with `Mathlib.Tactic.Core`'s `allGoals` (which
+   admits/recovers rather than failing fast).
+
+**Decision:**
+- **T0 core resolver fix**:
+  - In `src/Lean/Parser/Extension.lean`, add `isRegisteredSyntaxNodeKind` and `isParserConst`, and
+    restrict `isValidSyntaxNodeKind` to registered syntax node kinds or (only when
+    `Internal.isStage0 ()`) parser-typed constants (`Parser`, `TrailingParser`, `ParserDescr`,
+    `TrailingParserDescr`, `ParserFn`).
+  - In `src/Lean/Elab/Util.lean`, update `syntaxNodeKindOfAttrParam` to check
+    `isRegisteredSyntaxNodeKind` across `currNamespace` and `defaultParserNamespace` before falling
+    back to `isValidSyntaxNodeKind`.
+  - Qualify `@[builtin_tactic Lean.Parser.Tactic.«injection»]` and `«injections»` in
+    `src/Lean/Elab/Tactic/Injection.lean` alongside core's other qualified builtin tactics.
+- **Opt-in `MainGoal` sub-namespaces**:
+  - Move all goal-implicit primitives and new tacticals into `Lean.Elab.Tactic.MainGoal` and
+    `Lean.Elab.Tactic.Grind.MainGoal`, dropping `protected` from `subst`, `substEq`, `substVars`,
+    and `injection` inside `MainGoal`.
+  - Keep `MonadGoals`, `AttemptFailure`, `ExprArg`, `commitTacticIfNoEx`, `findStaleFVar?`, and
+    `checkedAssignMain` in `Lean.Elab.Tactic`, and re-export only PR #2's 4 non-colliding
+    combinators (`firstHyp`, `firstHyp?`, `whileGoals`, `andThenSubgoals`) in `Lean.Elab.Tactic`
+    and `Lean.Elab.Tactic.Grind`.
+
+**Alternatives Considered:**
+1. *Flat `Lean.Elab.Tactic` with `protected` on colliding names*: requires ongoing capture audits
+   across ~130 core namespace blocks, cannot protect against `` ``exact `` / attribute-key capture
+   without qualifying every usage, and collides with Mathlib's `allGoals`.
+
+**Consequences & Trade-offs:**
+- Zero shadowing of `Lean.Meta.*`, `Lean.Meta.Grind.*`, or Mathlib's `Lean.Elab.Tactic.allGoals`,
+  and stage0 builds reject accidental non-parser attribute-key capture.
+- Tactic authors write `open Lean Meta Elab Tactic MainGoal` (or `Tactic.Grind MainGoal`) once per
+  file/section.
+
+---
+
+## ADR-017: `ExprArg`, Thunk-Only `refine`, and `withIntro*` Context Ergonomics
+
+**Status:** Accepted
+
+**Context:**
+Goal-implicit primitives execute in the main goal's local context, whereas arguments passed eagerly
+with `(← ...)` are evaluated in the caller's ambient `LCtx`. After `intro` or `note`, writing
+``exact (← `(expr| ... $h ...))`` fails with `"unknown free variable"` unless wrapped in
+`withMainContext`. Separately, an eager `refine (e : Expr)` cannot distinguish newly created holes
+from pre-existing witness metavariables left intentionally out of the goal list, and raw `FVarId`
+APIs force `fvarId!` panics whenever matched `Expr`s are passed.
+
+**Decision:**
+- **`ExprArg` typeclass (`Goals.lean`, `Grind/Sym.lean`)**: define
+  `class ExprArg (m : Type → Type) (α : Type) where run : α → m Expr` with high-priority `Expr`,
+  `[MonadLiftT n m] : ExprArg m (n Expr)`, and `ExprArg GrindTacticM (Sym.SymM Expr)`. Parameterize
+  all expression-taking primitives (`exact`, `apply`, `note`, `change`, `changeHyp`,
+  `replaceTargetEq`, `replaceHyp`, `rwTarget`, `rwHyp`, `proveBy`, `exfalsoWith`, `byCases`,
+  `byCasesWith`) over `[ExprArg m α]`, evaluating `ExprArg.run` inside `withMainContext` (and
+  capturing `mvarCounter` before `ExprArg.run` in rewrites so caller-created holes become side
+  goals while pre-existing metavariables do not).
+- **Thunk-only `refine (k : m Expr)`**: run `k` inside `withMainContext` under `collectFreshMVars`,
+  filtering to unassigned non-`letRecAux` metavariables created by `k` (rejecting `.natural` mvars
+  unless `allowNatural := true`) and tagging untagged subgoals under the parent tag.
+- **`withIntro*` / `withNote` / `withByContra` + `getHypType`**: provide CPS wrappers (taking `k`
+  before optional `name`/`names`/`internalize` parameters) and generic `getHypType` for
+  straight-line `MetaM` calls that inspect newly introduced hypotheses without manual
+  `withMainContext`.
+- **Validated `Expr` handles & explicit invalidation**: validate hypothesis `Expr`s via
+  `ensureMainHypFVarId` + `findStaleFVar?` + `checkedAssignMain` (plus `occursCheck` before
+  assignment/assert/rewrite/byCases). Return `HypUpdate { hyp, subst }`,
+  `CasesBranch { ctorName, fields, subst }`, and `FVarSubst` from re-telescoping `Tactic.MainGoal`
+  primitives (`replaceHyp`, `rwHyp`, `symmHyp`, `casesWith`, `substEq`).
+
+**Alternatives Considered:**
+1. *Separate `*M` variants (`exactM`, `refineM`) or eager `refine (e : Expr)`*: doubles the API
+   surface (`exact`/`exactM`) and mis-captures pre-existing metavariables in `refine`.
+2. *Implicit handle remapping in `Tactic.State`*: requires modifying core `Tactic.State` and hides
+   re-telescoping costs and invalidation boundaries.
+
+**Consequences & Trade-offs:**
+- ``exact `(expr| ... $h ...)`` and ``refine `(expr| ... ?left ?right ...)`` work directly after
+  `intro`/`note` without `withMainContext`, while pre-existing witness metavariables stay untouched.
+- Straight-line `MetaM` calls (`mkAppM`, `inferType`) after `intro`/`note` still require `withIntro` /
+  `withNote` or `withMainContext`, failing loudly with `"unknown free variable"` if forgotten.
+
+---
+
+## ADR-018: `Grind.Goal` Hole-Free Append-Only Lifter Invariant and `reshareSubgoal` Hygiene
+
+**Status:** Accepted (amends ADR-014)
+
+**Context:**
+In `SymM` and `Grind.Goal`, local contexts are assumed hole-free and monotonically growing:
+`Sym.Pattern.mayAssign` (`Sym/MaxFVar.lean`) compares declaration indices assuming no holes,
+`Grind.Goal.nextDeclIdx` indexes `lctx.decls` positionally, and `Grind.Goal.processHypotheses`
+assumes no holes. Experimental verification showed that running `MVarId.clear`, `MVarId.revert`, or
+`Sym.preprocessMVar` compaction while preserving a `Grind.Goal` causes subsequent `intro`s to reuse
+indices `< nextDeclIdx` and silently skip internalization (making `finish` fail), or lets cleared
+facts persist in the E-graph. Frontier review also caught `dsimpMainGoal` creating mvars in the
+ambient `LCtx` rather than `decl.lctx`, and `reshareSubgoal` potentially clobbering shared targets or
+forcing `.natural` data witnesses to `.syntheticOpaque`.
+
+**Decision:**
+- **Append-only `Grind.MainGoal` surface in v1**: omit `clear`, `tryClear`, `revert`, `subst*`,
+  `MVarId.cases`, `injection`, `replaceHyp`, and `rwHyp` from `Grind.MainGoal`; expose only
+  target-changing and context-appending primitives (`exact`, `refl`, `assumption`, `refine`,
+  `apply`, `intro*`, `note`, `proveBy`, `change`, `replaceTargetEq`, `exfalso*`, `absurd`,
+  `rwTarget`, `dsimpMainGoal`, `byContra`, `finish`, `tryTrivialClose`).
+- **Guarded lifter (`src/Lean/Elab/Tactic/Grind/MainGoal.lean`)**: route all `MetaM`-backed
+  `Grind.MainGoal` steps through `liftMetaTacticAux` / `liftMetaTactic` / `liftMetaFinishingTactic`
+  under `commitGrindIfNoEx`. Unconditionally run `checkHoleFreeExtension` (verifying
+  `newSize >= oldSize`, identical `fvarId`, `isLet`, `type`, and `value?` modulo `Sym.isSameExpr`
+  across `[0 : oldSize)`, and no `none` holes in `[oldSize : newSize)`) and
+  `reshareSubgoalWithLCtx` (re-sharing newly appended local declarations via `Sym.preprocessExpr` as
+  well as targets).
+- **Hygiene fixes**:
+  - `reshareSubgoal` (`Grind/Sym.lean`) instantiates `rawTarget` before `Expr.equal`, uses
+    `mvarId.setType target'` when structurally equal, and sets `.syntheticOpaque` only when
+    `Meta.isProp target'` (preserving `.natural` witness metavariables).
+  - `dsimpMainGoalCore` (`Grind/DSimp.lean`) builds replacement metavariables with
+    `mkFreshExprMVarAt decl.lctx decl.localInstances target' .syntheticOpaque decl.userName`, and
+    `evalSymDSimp` delegates directly to it.
+  - `Grind.MainGoal.rwTarget` (`Grind/Rewrite.lean`) adds `(allowMVars : Bool := false)` and
+    `(cfg : Rewrite.Config := {})`; `Grind.MainGoal.byContra` (`Grind/Sym.lean`) preprocesses the
+    negated goal and introduces via `Grind.Goal.introN`.
+
+**Alternatives Considered:**
+1. *Guarding destructive `Grind` ops by `decl.index >= nextDeclIdx`*: fails to protect `SymM`'s
+   shared `MaxFVar` cache across goals and contradicts `SymM`/`Grind` invariants.
+2. *Calling `Sym.preprocessMVar` on every `Grind.MainGoal` step*: compacts holes (breaking
+   `nextDeclIdx`) and re-traverses the entire `LCtx` on every step.
+
+**Consequences & Trade-offs:**
+- `Sym` maximal sharing and `Grind.Goal.nextDeclIdx` invariants are enforced at the single `MetaM`
+  boundary (`liftMetaTacticAux`) without `sym.debug` overhead traps or `O(|LCtx|)` re-sharing of
+  existing hypotheses.
+- Monotone `Grind` hypothesis additions (`hide` via `isImplementationDetail` or `Grind.cases`
+  wrappers) can be added cleanly later without breaking the append-only invariant.

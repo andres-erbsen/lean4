@@ -15,38 +15,20 @@ Self-contained port of structural, name-independent tactics from `uwplse/StructT
 namespace ExprQuotUseCaseStructTact
 
 section Tactics
-open Lean Meta Elab Tactic
+open Lean Meta Elab Tactic MainGoal
 
-private def tryCommit (t : TacticM Unit) : TacticM Bool :=
-  Term.withoutTacticIncrementality true <| Term.withoutErrToSorry <| withoutRecover do
-    let s ← Tactic.saveState
-    Tactic.tryCatch (t *> pure true) fun _ => do
-      s.restore (restoreInfo := true); return false
-
-private partial def repeatAll (t : TacticM Unit) : TacticM Unit := do
-  let mut acc := #[]
-  for g in ← getUnsolvedGoals do
-    setGoals [g]
-    if ← tryCommit t then repeatAll t; acc := acc ++ (← getUnsolvedGoals)
-    else acc := acc.push g
-  setGoals acc.toList
-
-private def reduceMatchesStep : TacticM Unit := liftMetaTactic1 fun g => g.withContext do
+private def reduceMatchesStep : TacticM Unit := progress <| withMainContext do
   let red (e : Expr) : MetaM Expr := do
     Meta.transform (← instantiateMVars e) (post := fun cur => do
-    match ← reduceMatcher? cur with
-    | .reduced e' => return .visit e'.headBeta
-    | _ => return .continue)
-  let mut g' := g
-  let t ← g.getType
+      match ← reduceMatcher? cur with
+      | .reduced e' => return .visit e'.headBeta
+      | _ => return .continue)
+  let t ← getMainTarget
   let t' ← red t
-  if t' != t then g' ← g'.replaceTargetDefEq t'
-  for d in ← getLCtx do
-    if d.isImplementationDetail then continue
-    let ty' ← red d.type
-    if ty' != d.type then g' ← g'.replaceLocalDeclDefEq d.fvarId ty'
-  if g' == g then failure
-  return some g'
+  if t' != t then change t' (check := false)
+  forHyp fun h ty => do
+    let ty' ← red ty
+    if ty' != ty then changeHyp h ty' (check := false)
 
 private def subtermOccurs (needle haystack : Expr) : MetaM Bool := do
   let needle ← instantiateMVars needle
@@ -58,39 +40,39 @@ private def subtermOccurs (needle haystack : Expr) : MetaM Bool := do
   return false
 
 private def casesDiscr (x : Expr) (hyps : Array FVarId)
-    (fallbackHyps : Array FVarId := #[]) : TacticM Unit := withMainContext do
+    (fallbackHyps : Array FVarId := #[]) : TacticM Unit := focus <| withMainContext do
   let x ← instantiateMVars x
   if (← isConstructorApp'? x).isSome || (← isProof x) then failure
   let isDec ← match ← instantiateMVars (← inferType x) with
     | `(expr/reducible| Decidable _) => pure true
     | _ => pure false
-  let g ← getMainGoal
   let isNonLetFVar ← if x.isFVar then pure !(← x.fvarId!.getDecl).isLet else pure false
-  let subgoals ←
-    if isDec && isNonLetFVar then
-      pure ((← g.induction x.fvarId! ``Decidable.falseTrueCases).toList.map (·.mvarId))
+  if isDec && isNonLetFVar then
+    liftMetaTactic fun g =>
+      return (← g.induction x.fvarId! ``Decidable.falseTrueCases).toList.map (·.mvarId)
+  else
+    let xName ← mkFreshUserName `x
+    let hName? ← if isDec then pure none else some <$> mkFreshBinderNameForTactic `h
+    let arg : GeneralizeArg := { expr := x, xName? := some xName, hName? }
+    let tryGen (hs : Array FVarId) (g : MVarId) := do
+      let (_, newVars, g') ← g.generalizeHyp #[arg] hs
+      let some xNew := newVars[0]? | throwError "casesDiscr: generalize produced no variable"
+      return (xNew, g')
+    let xNew ← liftMetaTacticAux fun g => do
+      let (xNew, g') ← try tryGen hyps g catch _ =>
+        if fallbackHyps != hyps then tryGen fallbackHyps g else failure
+      return (mkFVar xNew, [g'])
+    if isDec then
+      liftMetaTactic fun g =>
+        return (← g.induction xNew.fvarId! ``Decidable.falseTrueCases).toList.map (·.mvarId)
     else
-      let xName ← mkFreshUserName `x
-      let hName? ← if isDec then pure none else some <$> mkFreshBinderNameForTactic `h
-      let arg : GeneralizeArg := { expr := x, xName? := some xName, hName? }
-      let tryGen (hs : Array FVarId) := do
-        let (_, newVars, g') ← g.generalizeHyp #[arg] hs
-        let some xNew := newVars[0]? | throwError "casesDiscr: generalize produced no variable"
-        return (xNew, g')
-      let (xNew, g') ← try tryGen hyps catch _ =>
-        if fallbackHyps != hyps then tryGen fallbackHyps else failure
-      g'.withContext do
-        if isDec then pure ((← g'.induction xNew ``Decidable.falseTrueCases).toList.map (·.mvarId))
-        else pure ((← g'.cases xNew).toList.map (·.mvarId))
-  let mut out := []
-  for sg in subgoals do
-    setGoals [sg]; discard <| tryCommit reduceMatchesStep; out := out ++ (← getUnsolvedGoals)
-  setGoals out
+      cases xNew
+  allGoals (try_ reduceMatchesStep)
 
 private def propHypFVarIds : TacticM (Array FVarId) := withMainContext do
   let mut res := #[]
-  for (h, ty) in ← localHypTypes do
-    if h.isFVar && (← isProp ty) then res := res.push h.fvarId!
+  for (h, ty) in ← getMainHyps (reverse := false) do
+    if ← isProp ty then res := res.push h.fvarId!
   return res
 
 /-! ## 1. `break_match` & `break_if` -/
@@ -127,11 +109,14 @@ private def splitIfCond (c dec : Expr) : TacticM Unit := withMainContext do
     let mut g ← simpIfTarget g
     for fv in ← g.getNondepPropHyps do g ← simpIfLocalDecl g fv
     return g
-  let hName ← mkFreshBinderNameForTactic `h
-  let (s1, s2) ← (← getMainGoal).byCasesDec (← instantiateMVars c) (← instantiateMVars dec) hName
-  let g1 ← simpAll s1.mvarId; let g2 ← simpAll s2.mvarId
-  if s1.mvarId == g1 && s2.mvarId == g2 then failure
-  replaceMainGoal [g1, g2]
+  let c ← instantiateMVars c
+  let dec ← instantiateMVars dec
+  liftMetaTactic fun g => do
+    let hName ← mkFreshBinderNameForTactic `h
+    let (s1, s2) ← g.byCasesDec c dec hName
+    let g1 ← simpAll s1.mvarId; let g2 ← simpAll s2.mvarId
+    if s1.mvarId == g1 && s2.mvarId == g2 then failure
+    return [g1, g2]
 
 private partial def splitFirstIfIn (e : Expr) : TacticM Unit := withMainContext do
   for (sub, _) in subterms e do
@@ -156,13 +141,11 @@ scoped elab "break_if" : tactic => breakIf
 /-! ## 2. `break_and`, `break_exists`, `tuple_inversion` -/
 
 private def breakAndStep : TacticM Unit := firstHyp fun h => fun
-  | `(expr/reducible| _ ∧ _) =>
-    liftMetaTactic fun g => return (← g.cases h.fvarId!).toList.map (·.mvarId)
+  | `(expr/reducible| _ ∧ _) => cases h
   | _ => failure
 
 private def breakExistsStep : TacticM Unit := firstHyp fun h => fun
-  | `(expr/reducible| ∃ _, _) =>
-    liftMetaTactic fun g => return (← g.cases h.fvarId!).toList.map (·.mvarId)
+  | `(expr/reducible| ∃ _, _) => cases h
   | _ => failure
 
 /--
@@ -175,11 +158,8 @@ Injects polymorphic pair equalities and requires `h` to be cleared so `repeat'` 
 def tupleInversion : TacticM Unit := firstHyp fun h => fun
   | `(expr/reducible| (?a, ?b) = (?c, ?d)) => do
     let _ := (a, b, c, d)
-    match ← Meta.injection (← getMainGoal) h.fvarId! with
-    | .solved => replaceMainGoal []
-    | .subgoal g' _ _ =>
-      if ← g'.withContext (return (← getLCtx).contains h.fvarId!) then failure
-      replaceMainGoal [g']
+    if (← injection h).isSome then
+      if ← hasHyp h then failure
   | _ => failure
 
 scoped elab "tuple_inversion" : tactic => tupleInversion
@@ -192,7 +172,7 @@ Rocq (`StructTactics.v`):
 Ltac find_rewrite := match goal with | [ H : _ = _ |- _ ] => rewrite H in * end.
 ```
 Guards against loops under `repeat'` via `subtermOccurs lhs rhs` (skipping `x = x` and
-`a = a + 1`) and remaps `visited` through `replaceLocalDecl`'s `FVarSubst`.
+`a = a + 1`) and remaps `visited` through `rwHyp`'s `FVarSubst`.
 -/
 def findRewriteCore (symm : Bool) : TacticM Unit := firstHyp fun h => fun
   | `(expr/reducible| ?X = ?Y) => do
@@ -200,27 +180,24 @@ def findRewriteCore (symm : Bool) : TacticM Unit := firstHyp fun h => fun
     if ← subtermOccurs lhs rhs then failure
     let mut curH := h
     let mut changed := false
-    if ← tryCommit do
-        let g ← getMainGoal; let tgt ← getMainTarget
-        let r ← g.rewrite tgt curH (symm := symm)
-        unless r.mvarIds.isEmpty && r.eNew != tgt do failure
-        replaceMainGoal [← g.replaceTargetEq r.eNew r.eqProof] then
+    if ← tryCommit <| focus do
+        progress (rwTarget curH (symm := symm))
+        unless (← getUnsolvedGoals).length == 1 do failure then
       changed := true
     let mut visited : Array Expr := #[curH]
     while true do
       let mut stepDone := false
-      for (h', ty') in ← withMainContext <| localHypTypes (reverse := true) do
+      for (h', ty') in ← getMainHyps (reverse := true) do
         if visited.contains h' then continue
         visited := visited.push h'
-        if let some rep ← observing? do
-            let g ← getMainGoal
-            let r ← g.rewrite ty' curH (symm := symm)
-            unless r.mvarIds.isEmpty && r.eNew != ty' do failure
-            let rep ← g.replaceLocalDecl h'.fvarId! r.eNew r.eqProof
-            if ← rep.mvarId.withContext (return (← getLCtx).contains h'.fvarId!) then failure
-            replaceMainGoal [rep.mvarId]; return rep then
+        if let some rep ← tryCommit? <| focus do
+            let rep ← rwHyp h' curH (symm := symm)
+            unless (← getUnsolvedGoals).length == 1 do failure
+            if ← hasHyp h' then failure
+            if (← getHypType rep.hyp) == ty' then failure
+            return rep then
           curH := rep.subst.apply curH
-          visited := (visited.map rep.subst.apply).push (mkFVar rep.fvarId)
+          visited := (visited.map rep.subst.apply).push rep.hyp
           changed := true; stepDone := true; break
       unless stepDone do break
     unless changed do failure

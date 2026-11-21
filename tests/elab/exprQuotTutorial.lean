@@ -13,7 +13,8 @@ A tour of Lean's `` `(expr[/rel]| ...) `` syntax for matching, inspecting, and b
    `subtermsUnderBinders`, `matchDiscriminants`).
 6. Diagnostics (`#check_pattern`, `trace.Meta.Match.expr`, `linter.exprQuot.*`).
 7. Concise comparison with Rocq `Ltac` (`match goal` / `context[...]`).
-8. Goal loops and symbolic stepping (`whileGoals`, `andThenSubgoals`, and `GrindTacticM`).
+8. `MVarId`-free goal loops and tactics (`MainGoal`, `Grind.MainGoal`, `whileGoals`,
+   `andThenSubgoals`, `dispatch`, `withIntro`, and `ExprArg`).
 -/
 
 namespace ExprQuotTutorial
@@ -152,12 +153,9 @@ Concrete splice types (`($a : Nat) + 1`) resolve typeclasses statically with zer
 untyped `$a + $b` synthesizes splice-dependent instances at runtime. Explicit `?h` (shared per name)
 and `?_` (distinct) allocate `.syntheticOpaque` holes; unresolved implicits fail statically. -/
 
-elab "split_conj" : tactic => withMainContext do
-  let goal ← getMainGoal
+elab "split_conj" : tactic => MainGoal.refine do
   let `(?a ∧ ?b) ← getMainTarget | throwError "split_conj: expected conjunction"
-  let pf ← `(expr| (And.intro ?l ?r : $a ∧ $b))
-  goal.assign pf
-  replaceMainGoal (← getMVarsNoDelayed pf).toList
+  `(expr| (And.intro ?l ?r : $a ∧ $b))
 
 example (p q : Prop) (hp : p) (hq : q) : p ∧ q := by
   split_conj <;> assumption
@@ -189,12 +187,11 @@ run_meta do
 - `matchDiscriminants` visits `match` discriminants; for `if`/`dite`, use `subterms`. -/
 
 elab "try_impl_hyp" : tactic => do
-  let goal ← getMainGoal
-  goal.firstHyp fun h ty => do
+  firstHyp fun h ty => do
     let `(expr/reducible| ?_ → _) := ty | failure
-    let [g] ← goal.apply h | failure
-    g.assumption
-  replaceMainGoal []
+    MainGoal.solve1 do
+      MainGoal.apply h
+      MainGoal.assumption
 
 example (p q r : Prop) : p → (p → r) → (q → r) → r := by
   intros
@@ -307,7 +304,6 @@ private theorem impEqOf (p q : Prop) (hp : p) : (p → q) = q :=
 
 /-- Simplify `P → Q` to `Q` inside any `∀`-quantified hypothesis using `h1 : P`. -/
 elab "use_hyp_under" : tactic => do
-  let goal ← getMainGoal
   firstHyp fun h1 P => do
     firstHyp (except := [h1]) fun h2 ty2 => do
       for case (`(expr/reducible| $P → ?Q), ctx) in subtermsUnderBinders ty2 do
@@ -325,7 +321,7 @@ elab "use_hyp_under" : tactic => do
         let pf ← mkCongrArg ctxFn fnEq
         let tyNew := ctx.fill Q
         if ← isDefEq (← inferType pf) (← mkEq ty2 tyNew) then
-          replaceMainGoal [(← goal.replaceLocalDecl h2.fvarId! tyNew pf).mvarId]
+          discard <| MainGoal.replaceHyp h2 (← mkEqMP pf h2) (type? := some tyNew)
           return
       failure
 
@@ -333,19 +329,43 @@ example (P : Prop) (Q R : Nat → Prop) (hp : P) (h : ∀ n, (P → Q n) ∧ R n
   use_hyp_under
   exact h 3
 
-/-! ## Chapter 8: Goal Loops and Symbolic Stepping
+/-! ## Chapter 8: `MVarId`-Free Tactics, Goal Loops, and Symbolic Stepping
 
-`whileGoals step` focuses `[g]` on each iteration, checks cancellation, and prepends resulting
-subgoals ahead of remaining siblings. Unlike Rocq's `repeat tac` (which succeeds silently when `tac`
-fails), `whileGoals` loops until no goals remain or `step` throws. `andThenSubgoals tac first rest`
-generalizes Rocq's fixed-arity `tac; [t1 | t2]`: it runs `first` on subgoal `0` and `rest` on each
-remaining sibling, skipping subgoals already solved by `first` (such as an unassigned `?m : Nat`
-witness goal resolved while solving an earlier premise).
+Opening `Lean.Elab.Tactic.MainGoal` (for `TacticM`) or `Lean.Elab.Tactic.Grind.MainGoal` (for
+`GrindTacticM` in `sym =>` mode) provides a goal-implicit vocabulary without manual `MVarId`
+threading (`getMainGoal`, `replaceMainGoal`, `fvarId!`, or `.withContext`):
 
-`GrindTacticM` (`sym =>` mode) mirrors these with `Grind.whileGoals (headBeta := true)`,
-`Grind.andThenSubgoals`, `applyDecl`, `Grind.firstHyp?`, `refl?`, `assumption?`, and
-`simpMainGoal` (with a unique `cacheKey?`), plus opt-in `Sym.Simp.simpExistsEq` (`∃ x, x = a ∧ p x`
-↦ `p a`). -/
+- **Shared `MonadGoals` tacticals**: `whileGoals`, `andThenSubgoals`, `dispatch`, `allGoals`,
+  `anyGoals`, `tryCommit` / `tryCommit?` / `try_`, `first`, `solve1`, `progress`, `repeatAll`,
+  `onGoal`, `firstHyp` / `firstHyp?`, `forHyp`, `getMainHyps`, `hasHyp`, `getHypType`. Focusing
+  tacticals automatically enter the focused goal's local context.
+- **`Tactic.MainGoal` primitives**: `exact`, `refl`, `assumption`, `contradiction`, `refine`,
+  `apply`, `applyDecl`, `intro` / `introN` / `intros` and `withIntro` / `withIntroN` / `withIntros`,
+  `note` / `withNote`, `proveBy`, `clear` / `tryClear`, `revert`, `replaceHyp`, `cases` /
+  `casesWith`, `byCases` / `byCasesWith`, `subst` / `substEq` / `substVars`, `injection`,
+  `change` / `changeHyp`, `replaceTargetEq`, `rwTarget` / `rwHyp`, `exfalso` / `exfalsoWith`,
+  `absurd`, `symm` / `symmHyp`, `simpMainGoal`, `constructor`, `left`, `right`.
+- **Context rule & `ExprArg`**: primitives fetch the main goal at call time and accept
+  `[ExprArg m α]` (plain `Expr`, `` `(expr| ...) ``, `MetaM Expr`, `TacticM Expr`, or `SymM Expr`),
+  (plain `Expr`, `` `(expr| ...) ``, `MetaM Expr`, `TacticM Expr`, or `SymM Expr`), evaluating
+  templates inside the current main goal's local context—so `exact `(expr| ... $h ...)` works
+  directly after `intro` or `note`. `refine` takes a thunk `m Expr` so `?h`/`?_` holes become
+  tagged subgoals in creation order. Use `withIntro`/`withNote` (note `k` comes *before* optional
+  `name`/`internalize`!) or `withMainContext` when straight-line `MetaM` calls inspect a newly
+  introduced hypothesis.
+- **`Grind.MainGoal` append-only invariant**: `sym =>` tactics forbid `clear`, `revert`, `subst`,
+  and `replaceHyp` because `SymM` / `Grind.Goal` require hole-free, monotonically growing local
+  contexts. `Grind.MainGoal` mirrors the target-changing and context-appending primitives (`exact`,
+  `refl`, `assumption`, `refl?`, `assumption?`, `tryTrivialClose`, `refine`, `apply`, `applyDecl`,
+  `intro` / `withIntro`, `note` / `withNote`, `proveBy`, `byContra` / `withByContra`, `change`,
+  `replaceTargetEq`, `rwTarget`, `exfalso` / `exfalsoWith`, `absurd`, `dsimpMainGoal`,
+  `simpMainGoal`, `internalize`, `internalizeAll`, `finish`, `headBetaMainGoal`) through a guarded
+  lifter that enforces hole-free context extension and re-shares targets and new declarations.
+- **`whileGoals` & `andThenSubgoals`**: `whileGoals step` focuses `[g]` per iteration, checks
+  cancellation, and prepends subgoals depth-first (call `headBetaMainGoal` inside `step` in
+  `sym =>` when head-beta reduction is needed). `andThenSubgoals tac first rest` runs `first` on
+  subgoal `0` and `rest` on each remaining subgoal, skipping subgoals already solved by `first`
+  (such as an unassigned `?m : Nat` witness goal resolved while proving `n + k = ?m`). -/
 
 inductive MiniCmd where | skip | add (k : Nat) | seq (p q : MiniCmd)
 
@@ -357,25 +377,41 @@ inductive MiniExec : MiniCmd → Nat → (Nat → Prop) → Prop
 theorem MiniExec.seq_cps (h : MiniExec p n fun m => MiniExec q m post) :
     MiniExec (.seq p q) n post := .seq h fun _ hm => hm
 
-partial def miniExecStep : TacticM Unit := withMainContext do
-  let applyRule (r : Name) : TacticM Unit := do
-    replaceMainGoal (← (← getMainGoal).apply (← mkConstWithFreshMVarLevels r))
+section TacticMainGoalTutorial
+open MainGoal
+
+partial def miniExecStep : TacticM Unit := do
   match ← getMainTarget with
-  | `(MiniExec .skip _ _) => applyRule ``MiniExec.skip
-  | `(MiniExec (.seq _ _) _ _) => applyRule ``MiniExec.seq_cps
+  | `(MiniExec .skip _ _) => applyDecl ``MiniExec.skip
+  | `(MiniExec (.seq _ _) _ _) => applyDecl ``MiniExec.seq_cps
   | `(MiniExec (.add _) _ _) =>
     -- `MiniExec.add` yields `[n + k = ?m, post ?m, ?m : Nat]`; `refl` instantiates `?m`,
     -- so `andThenSubgoals` skips the solved `?m : Nat` witness goal automatically.
-    andThenSubgoals (applyRule ``MiniExec.add) (first := do (← getMainGoal).refl)
-  | _ => (← getMainGoal).refl <|> (← getMainGoal).assumption
+    andThenSubgoals (applyDecl ``MiniExec.add) (first := refl)
+  | _ => first [refl, assumption]
 
 elab "mini_exec" : tactic => whileGoals miniExecStep
 
 example (n : Nat) : MiniExec (.seq (.add 2) (.seq (.add 3) .skip)) n (· = (n + 2) + 3) := by
   mini_exec
 
+elab "split_and_intro" : tactic => do
+  withIntro fun h => do
+    let `(expr| (?a ∧ True) ∧ ?b) ← getMainTarget | throwError "unexpected target"
+    let pf ← proveBy `(expr| True) (exact (mkConst ``True.intro))
+    let hTrue ← note pf `hTrue
+    dispatch (refine `(expr| (And.intro ?left ?right : ($a ∧ True) ∧ $b))) [
+      exact `(expr| And.intro $h $hTrue),
+      refl
+    ]
+
+example (P : Prop) (n : Nat) : P → (P ∧ True) ∧ n + 0 = n := by
+  split_and_intro
+
+end TacticMainGoalTutorial
+
 section SymStepping
-open Lean.Elab.Tactic.Grind
+open Lean.Elab.Tactic.Grind Lean.Elab.Tactic.Grind.MainGoal
 
 syntax (name := miniSym) "mini_sym" : grind
 
@@ -389,25 +425,29 @@ syntax (name := miniSym) "mini_sym" : grind
     if ← refl? then return
     if ← assumption? then return
     throwError "mini_sym: cannot discharge{indentExpr (← getMainTarget)}"
-  whileGoals (headBeta := true) do
+  whileGoals do
+    headBetaMainGoal
     match (modulo := sym) ← getMainTarget with
     | `(MiniExec .skip _ _) => applyDecl ``MiniExec.skip
     | `(MiniExec (.seq _ _) _ _) => applyDecl ``MiniExec.seq_cps
     | `(MiniExec (.add _) _ _) =>
       andThenSubgoals (applyDecl ``MiniExec.add) side (pure ())
+    | `(∀ _, _) => discard intro
     | _ =>
-      let g ← getMainGoal
       if ← simpMainGoal postM (cacheKey? := `miniSymPost) then return
-      if (← getMainGoal).mvarId != g.mvarId then return
+      let tgt ← getMainTarget
       let some () ← firstHyp? (fun h ty => do
-          let tgt ← getMainTarget
           let `(expr/sym| $tgt) := ty | failure
-          (← getMainGoal).mvarId.assign h
-          replaceMainGoal [])
-        | throwError "mini_sym: stuck at{indentExpr (← getMainTarget)}"
+          exact h)
+        | throwError "mini_sym: stuck at{indentExpr tgt}"
 
 example (n : Nat) (P : Nat → Prop) (hP : P (n + 5)) :
     MiniExec (.seq (.add 2) (.seq (.add 3) .skip)) n fun m => ∃ k, k = 5 ∧ m = n + k ∧ P m := by
+  sym => mini_sym
+
+example (P : Nat → Prop) :
+    ∀ n, P (n + 5) →
+      MiniExec (.seq (.add 2) (.seq (.add 3) .skip)) n fun m => ∃ k, k = 5 ∧ m = n + k ∧ P m := by
   sym => mini_sym
 
 end SymStepping

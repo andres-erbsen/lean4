@@ -8,7 +8,7 @@ Self-contained port of Rocq's `Stdlib.MSets.MSetDecide` (`WDecideOn`):
 - `FSet α`: list-backed finite set model with `Membership`, set ops, and `*_iff` specs.
 - `isMSetProp`: 15-arm `DiscrTree`-indexed `` `(expr/structural +inst| ...) `` classifier
   replacing Rocq's `Inductive MSet_Prop` + `auto 100` hint search.
-- `discard_nonMSet`: reverse-order context pruning via `localHypTypes` + `MVarId.tryClear`.
+- `discard_nonMSet`: reverse-order context pruning via `forHyp` + `tryClear`.
 - `collectElemWitnesses`: binder-aware witness extraction via `subtermsUnderBinders`.
 - `fsetdec`: normalization, witness instantiation, `substMSet`, and `whileGoals` + lazy
   `Classical.em` decision loop.
@@ -71,26 +71,7 @@ theorem not_iff_iff (P Q : Prop) : (¬ (P ↔ Q)) ↔ ((P ∧ ¬ Q) ∨ (¬ P �
 end FSet
 
 section Tactics
-open Lean Meta Elab Tactic
-
-private def tryCommit (t : TacticM Unit) : TacticM Bool :=
-  Term.withoutTacticIncrementality true <| Term.withoutErrToSorry <| withoutRecover do
-    let s ← Tactic.saveState
-    Tactic.tryCatch (t *> pure true) fun _ => do
-      s.restore (restoreInfo := true); return false
-
-private def allGoals (t : TacticM Unit) : TacticM Unit := do
-  let mut acc := #[]
-  for g in ← getUnsolvedGoals do setGoals [g]; t; acc := acc ++ (← getUnsolvedGoals)
-  setGoals acc.toList
-
-private partial def repeatAll (t : TacticM Unit) : TacticM Unit := do
-  let mut acc := #[]
-  for g in ← getUnsolvedGoals do
-    setGoals [g]
-    if ← tryCommit t then repeatAll t; acc := acc ++ (← getUnsolvedGoals)
-    else acc := acc.push g
-  setGoals acc.toList
+open Lean Meta Elab Tactic MainGoal
 
 private def extractFSetElemTy? (setTy : Expr) : MetaM (Option Expr) := do
   match ← whnfR setTy with | `(expr/structural| FSet ?α) => return some α | _ => return none
@@ -109,7 +90,7 @@ private def inferMSetTypes? : TacticM (Option (Expr × Expr)) := withMainContext
       | _ => pure ()
     return none
   if let some res ← checkExpr (← getMainTarget) then return some res
-  for (_, ty) in ← localHypTypes (reverse := true) do
+  for (_, ty) in ← getMainHyps do
     if let some α ← extractFSetElemTy? ty then return some (α, ty)
     if let some res ← checkExpr ty then return some res
   return none
@@ -150,14 +131,13 @@ partial def isMSetProp (elemTy setTy e : Expr) : MetaM Bool := do
 
 /--
 Rocq (`Stdlib.MSets.MSetDecide`): `discard_nonMSet` prunes non-MSet hypotheses newest-first using
-`MVarId.tryClear` so dependent witnesses (e.g., bounds inside `Fin n`) stay intact.
+`forHyp` + `tryClear` so dependent witnesses (e.g., bounds inside `Fin n`) stay intact.
 -/
-def discardNonMSet (elemTy setTy : Expr) : TacticM Unit := liftMetaTactic1 fun g => g.withContext do
-  let mut g' := g
-  for (h, ty) in ← localHypTypes (reverse := true) do
+def discardNonMSet (elemTy setTy : Expr) : TacticM Unit :=
+  forHyp fun h ty => do
     if ← isProp ty then
-      unless ← isMSetProp elemTy setTy ty do g' ← g'.tryClear h.fvarId!
-  return some g'
+      unless ← isMSetProp elemTy setTy ty do
+        discard <| tryClear h
 
 scoped elab "discard_nonMSet" : tactic => do
   let some (elemTy, setTy) ← inferMSetTypes?
@@ -170,117 +150,120 @@ private def collectElemWitnesses (elemTy setTy : Expr) : TacticM (Array Expr) :=
   let scan (e : Expr) (acc : Array Expr) : MetaM (Array Expr) := do
     let mut out := acc
     for (sub, ctx) in subtermsUnderBinders e do
-      let bvs := ctx.binders.map (·.fvarId!)
+      let isBound (fv : FVarId) := ctx.binders.any (· == mkFVar fv)
       match (modulo := structural +inst) sub with
       | `(@Membership.mem _ _ _ ?s ?x)
       | `(FSet.Mem ?x ?s) =>
-        if !x.hasAnyFVar (bvs.contains ·) then
+        if !x.hasAnyFVar isBound then
           if (← isDefEq (← inferType x) elemTy) && (← isDefEq (← inferType s) setTy) then
             out := out.push x
       | `(@Eq ?T ?x ?y) =>
         if ← isDefEq T elemTy then
-          if !x.hasAnyFVar (bvs.contains ·) then out := out.push x
-          if !y.hasAnyFVar (bvs.contains ·) then out := out.push y
+          if !x.hasAnyFVar isBound then out := out.push x
+          if !y.hasAnyFVar isBound then out := out.push y
       | _ => pure ()
     return out
   raw ← scan (← getMainTarget) raw
-  for (h, ty) in ← localHypTypes do
+  for (h, ty) in ← getMainHyps (reverse := false) do
     if ← isDefEq ty elemTy then raw := raw.push h
     if ← isProp ty then raw ← scan ty raw
   let mut dedup : Array Expr := #[]
   for w in raw do unless ← dedup.anyM (isDefEq · w) do dedup := dedup.push w
   return dedup
 
-private def instMSetHyps (elemTy setTy : Expr) : TacticM Unit := withMainContext do
+private def instMSetHyps (elemTy setTy : Expr) : TacticM Unit := do
   let witnesses ← collectElemWitnesses elemTy setTy
-  for (h, ty) in ← localHypTypes (reverse := true) do
+  forHyp fun h ty => do
     if ← isProp ty then
       if let .forallE _ dom _ _ := (← whnfR ty) then
         if ← isDefEq dom elemTy then
           for w in witnesses do
             let pf := mkApp h w
             let pTy ← inferType pf
-            unless ← (← localHypTypes).anyM fun (_, t) => isDefEq t pTy do
-              let g ← getMainGoal
-              replaceMainGoal [(← g.note ((← getLCtx).getUnusedName `Hinst) pf).2]
+            unless ← (← getMainHyps).anyM fun (_, t) => isDefEq t pTy do
+              discard <| note pf `Hinst
 
 private def substMSetStep (elemTy setTy : Expr) : TacticM Unit := firstHyp fun h ty => do
   let `(expr/structural +inst| @Eq ?T ?x ?y) := ty | failure
   unless ← (isDefEq T elemTy <||> isDefEq T setTy) do failure
-  let g ← getMainGoal
   if ← isDefEq x y then
-    let g' ← g.tryClear h.fvarId!; if g' == g then failure; replaceMainGoal [g']; return
-  if ← tryCommit (liftMetaTactic1 fun m => some <$> Lean.Meta.subst m h.fvarId!) then return
+    unless ← tryClear h do failure
+    return
+  if ← tryCommit (subst h) then return
   if (subterms y).toArray.any (·.1 == x) then failure
-  let mut rewrote := false
-  let tgt ← getMainTarget
-  if (subterms tgt).toArray.any (·.1 == x) then
-    let r ← g.rewrite tgt h
-    if r.mvarIds.isEmpty && r.eNew != tgt then
-      replaceMainGoal [← g.replaceTargetEq r.eNew r.eqProof]; rewrote := true
+  let nGoals := (← getUnsolvedGoals).length
+  let mut rewrote ← tryCommit do
+    let tgt ← getMainTarget
+    unless (subterms tgt).toArray.any (·.1 == x) do failure
+    rwTarget h
+    unless (← getUnsolvedGoals).length == nGoals && (← getMainTarget) != tgt do failure
   unless rewrote do
-    for (h', ty') in ← localHypTypes (reverse := true) (except := [h]) do
+    for (h', ty') in ← getMainHyps (except := [h]) do
       if (← isProp ty') && (subterms ty').toArray.any (·.1 == x) then
-        let r ← g.rewrite ty' h
-        if r.mvarIds.isEmpty && r.eNew != ty' then
-          replaceMainGoal [(← g.replaceLocalDecl h'.fvarId! r.eNew r.eqProof).mvarId]
-          rewrote := true; break
+        if ← tryCommit do
+          let upd ← rwHyp h' h
+          unless (← getUnsolvedGoals).length == nGoals && (← getHypType upd.hyp) != ty' do
+            failure
+        then
+          rewrote := true
+          break
   unless rewrote do failure
-  replaceMainGoal [← (← getMainGoal).tryClear h.fvarId!]
+  discard <| tryClear h
 
 private def fsetPropStep : TacticM Unit := withMainContext do
-  let g ← getMainGoal; let tgt ← getMainTarget
-  let hyps ← localHypTypes (reverse := true)
+  let tgt ← getMainTarget
+  let hyps ← getMainHyps
   match (modulo := reducible) tgt with
   | `(_ ∧ _) | `(_ ↔ _) =>
-    evalTactic (← `(tactic| constructor)); return
+    constructor; return
   | `(¬ _) | `(@Ne _ _ _) =>
-    liftMetaTactic1 fun m => return some (← m.intro1).2; return
+    discard <| intro; return
   | `(?P → ?Q) =>
     if (← isProp P) && (← isProp Q) then
-      liftMetaTactic1 fun m => return some (← m.intro1).2; return
+      discard <| intro; return
   | _ => pure ()
   for (h, ty) in hyps do
     match ty with
     | `(expr/reducible| False) | `(expr/reducible| _ ∧ _) | `(expr/reducible| _ ∨ _)
     | `(expr/reducible| _ ↔ _) | `(expr/reducible| Exists _) =>
-      liftMetaTactic fun m => return (← m.cases h.fvarId!).toList.map (·.mvarId); return
+      cases h; return
     | `(expr/structural +inst| @Ne _ ?a ?b) | `(expr/structural +inst| ¬ (@Eq _ ?a ?b)) =>
       if ← isDefEq a b then
-        g.assign (← mkFalseElim tgt (mkApp h (← mkEqRefl a))); replaceMainGoal []; return
+        exfalsoWith (mkApp h <$> mkEqRefl a); return
     | `(expr/reducible| (@Eq _ ?a ?b) → _) =>
       if ← isDefEq a b then
-        let (_, g') ← g.note (← h.fvarId!.getUserName) (mkApp h (← mkEqRefl a))
-        replaceMainGoal [← g'.clear h.fvarId!]; return
+        let decl ← getFVarLocalDecl h
+        discard <| note (mkApp h <$> mkEqRefl a) decl.userName
+        clear h; return
     | _ => pure ()
   firstHyp fun h1 ty1 => do
     unless ← isProp ty1 do failure
     firstHyp (except := [h1]) fun h2 => fun
-      | `(expr/structural +inst| ¬ $ty1) => do
-        g.assign (← mkFalseElim tgt (mkApp h2 h1)); replaceMainGoal []
+      | `(expr/structural +inst| ¬ $ty1) => absurd h1 h2
       | _ => failure
 
-private partial def fsetAuto (g : MVarId) (depth : Nat := 8) : MetaM Bool := g.withContext do
-  if ← g.assumptionCore then return true
-  if (← observing? g.refl).isSome then return true
-  if depth == 0 then return false
-  if (← whnfR (← g.getType)).isForall then return ← fsetAuto (← g.intro1).2 depth
-  let hyps := (← getLCtx).foldl (init := #[]) fun hs d =>
-    if d.isImplementationDetail then hs else hs.push d.toExpr
+private partial def fsetAuto (depth : Nat := 8) : TacticM Unit := solve1 do
+  if ← tryCommit assumption then return
+  if ← tryCommit refl then return
+  let depth' + 1 := depth | failure
+  if (← whnfR (← getMainTarget)).isForall then
+    discard <| intro
+    fsetAuto depth
+    return
+  let hyps := (← getMainHyps (reverse := false)).map (·.1)
   for r in hyps ++ #[mkConst ``True.intro, mkConst ``And.intro,
       mkConst ``Or.inl, mkConst ``Or.inr] do
     unless ← isProp (← inferType r) do continue
-    let s ← saveState
-    try
-      let gs ← withReducible <| g.apply r
-      if ← gs.allM fun g' => return (← isProp (← g'.getType)) && (← fsetAuto g' (depth - 1))
-      then return true
-    catch _ => pure ()
-    restoreState s
-  return false
+    if ← tryCommit do
+      withReducible <| apply r
+      allGoals do
+        unless ← isProp (← getMainTarget) do failure
+        fsetAuto depth'
+    then return
+  failure
 
 private def assertOneDec (elemTy setTy : Expr) : TacticM Unit := withMainContext do
-  let hyps ← localHypTypes (reverse := true)
+  let hyps ← getMainHyps
   let decided (atom : Expr) : MetaM Bool := hyps.anyM fun (_, ty) => do
     if ← isDefEq ty atom then return true
     if let `(expr/structural +inst| ¬ ?P) := ty then return ← isDefEq P atom
@@ -300,17 +283,13 @@ private def assertOneDec (elemTy setTy : Expr) : TacticM Unit := withMainContext
   for (_, ty) in hyps do if ← isProp ty then cands := cands ++ (← collect ty)
   for atom in cands do
     unless ← decided atom do
-      let g ← getMainGoal
-      let (hEm, g') ← g.note `hdec (← mkAppM ``Classical.em #[atom])
-      replaceMainGoal ((← g'.cases hEm).toList.map (·.mvarId)); return
+      byCases atom `hdec; return
   failure
 
 private partial def fsetdecRec (elemTy setTy : Expr) (fuel : Nat := 16) : TacticM Unit :=
   whileGoals do
     if ← tryCommit fsetPropStep then return
-    if ← tryCommit (do
-        unless ← fsetAuto (← getMainGoal) do failure
-        replaceMainGoal []) then return
+    if ← tryCommit fsetAuto then return
     if ← tryCommit (substMSetStep elemTy setTy) then return
     let fuel' + 1 := fuel | throwError "fsetdec: out of decidability fuel"
     if ← tryCommit (assertOneDec elemTy setTy) then
@@ -323,16 +302,15 @@ Rocq (`Stdlib.MSets.MSetDecide`): `intros; discard_nonMSet; fsetdec_body`.
 Each phase uses `allGoals` so early discharge (e.g., `x ∈ ∅`) finishes cleanly.
 -/
 def fsetdec : TacticM Unit := do
-  evalTactic (← `(tactic| intros))
+  discard <| intros
   let some (elemTy, setTy) ← inferMSetTypes? | throwError "fsetdec: could not infer FSet types"
   discardNonMSet elemTy setTy
   allGoals (evalTactic (← `(tactic| try simp only [FSet.subset_iff, FSet.eqSet_iff,
     FSet.emptySet_iff] at *)))
-  allGoals (repeatAll <| withMainContext do
+  allGoals (repeatAll do
     match (modulo := reducible) ← getMainTarget with
-    | `(_ ∧ _) | `(_ ↔ _) => evalTactic (← `(tactic| constructor))
-    | `(∀ _, _) | `(¬ _) =>
-      liftMetaTactic1 fun m => return some (← m.intro1).2
+    | `(_ ∧ _) | `(_ ↔ _) => constructor
+    | `(∀ _, _) | `(¬ _) => discard <| intro
     | _ => failure)
   allGoals (instMSetHyps elemTy setTy)
   allGoals (evalTactic (← `(tactic| try simp only [FSet.empty_iff, FSet.singleton_iff,

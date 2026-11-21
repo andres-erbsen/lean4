@@ -8,7 +8,7 @@ A self-contained separation logic (`HProp`, `HProp.emp`, `HProp.sep`, `HProp.pts
 - structural `emp`/`sep` reification and normalization via `` `(expr| ...) ``;
 - `ExprTemplate` entailment proof-term synthesis (`normalizeSep`, `proveSepAppend`, `pullClause`);
 - backtracking frame cancellation across existential witness metavariables using
-  `MVarId.firstHyp?` and `isDefEq`.
+  `firstHyp?` and `isDefEq`.
 -/
 
 namespace ExprQuotUseCaseSepLogic
@@ -93,7 +93,7 @@ theorem pure_r {P : Prop} {Q R : HProp} (hQR : Q ⊢ₛ R) (hp : P) : Q ⊢ₛ �
 end Entails
 
 section Tactic
-open Lean Meta Elab Tactic
+open Lean Meta Elab Tactic MainGoal
 
 /-- Reifies a flat list of atomic `HProp` clauses as right-associated `HProp.sep ... HProp.emp`. -/
 def denote : List Expr → MetaM Expr
@@ -184,35 +184,33 @@ def solveEntails (P Q : Expr) : MetaM (Option Expr) := do
     return some (← `(expr| Entails.trans $toNorm (Entails.trans $mid $fromNorm)))
 
 private def applyAndIntro (rule : Name) : TacticM Unit := do
-  replaceMainGoal (← (← getMainGoal).apply (← mkConstWithFreshMVarLevels rule))
-  evalTactic (← `(tactic| intro _))
+  applyDecl rule
+  discard intro
 
 /-- One step of `sep_cancel`: peels `ex`/`pure`, cancels `Entails`, or discharges `Holds`. -/
 partial def sepCancelStep : TacticM Unit := withMainContext do
-  let g ← getMainGoal
   let tgt ← getMainTarget
   match tgt with
   | `(Entails (HProp.ex _) _) => applyAndIntro ``Entails.ex_l
   | `(Entails (HProp.sep (HProp.pure _) _) _) => applyAndIntro ``Entails.pure_l
-  | `(Entails _ (HProp.ex _)) =>
-    replaceMainGoal (← g.apply (← mkConstWithFreshMVarLevels ``Entails.ex_r))
+  | `(Entails _ (HProp.ex _)) => applyDecl ``Entails.ex_r
   | `(Entails _ (HProp.sep (HProp.pure _) _)) =>
-    andThenSubgoals (do replaceMainGoal (← g.apply (mkConst ``Entails.pure_r)))
+    andThenSubgoals (applyDecl ``Entails.pure_r)
       (first := whileGoals sepCancelStep)
-      (rest := evalTactic (← `(tactic| try (first | rfl | assumption | omega | decide))))
+      (rest := try_ (first [refl, assumption, evalTactic (← `(tactic| omega)),
+        evalTactic (← `(tactic| decide))]))
   | `(Entails ?P ?Q) =>
-    if let some pf ← solveEntails P Q then g.assign pf; replaceMainGoal []
+    if let some pf ← solveEntails P Q then exact pf
     else throwError "sep_cancel: cannot prove{indentExpr tgt}"
-  | `(Exists _) =>
-    replaceMainGoal (← g.apply (← mkConstWithFreshMVarLevels ``Exists.intro))
+  | `(Exists _) => applyDecl ``Exists.intro
   | `(Holds ?h ?Q) =>
-    let some pf ← g.firstHyp? fun hyp hypTy => do
+    let some pf ← firstHyp? fun hyp hypTy => do
         let `(expr/reducible| Holds ?h' ?P) := hypTy | failure
         unless ← isDefEq h' h do failure
         let some entPf ← solveEntails P Q | failure
         `(expr| ($entPf : Entails $P $Q) $h $hyp)
       | throwError "sep_cancel: no matching heap hypothesis for{indentExpr tgt}"
-    g.assign pf; replaceMainGoal []
+    exact pf
   | _ => throwError "sep_cancel: unsupported goal{indentExpr tgt}"
 
 scoped elab "sep_cancel" : tactic => whileGoals sepCancelStep
@@ -230,7 +228,7 @@ theorem cancel_exists_and_pure (l₁ l₂ : Addr) :
     (∃ʰ u, ⌜2 < 5⌝ ∗ l₁ ↦ u ∗ l₂ ↦ 10) ⊢ₛ ∃ʰ F, ∃ʰ v, ⌜v > 5⌝ ∗ l₂ ↦ v ∗ F := by sep_cancel
 
 /--
-`MVarId.firstHyp?` iterates newest-first and rolls back any witness unification (`?w := 99`)
+`firstHyp?` iterates newest-first and rolls back any witness unification (`?w := 99`)
 made while testing `_hWrong` before succeeding on `hRight` (`?w := 42`).
 -/
 theorem holds_backtrack_hyps (h hOther : Heap) (l₁ l₂ l₃ : Addr)

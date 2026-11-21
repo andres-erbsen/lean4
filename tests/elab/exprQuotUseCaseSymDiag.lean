@@ -40,18 +40,17 @@ inductive Even : Nat → Prop
 /-- `even_sym` proves `Even k` for numerals `k` by peeling offsets `?n + 2` off the goal. -/
 syntax (name := evenSym) "even_sym" : grind
 
-open Lean.Elab.Tactic.Grind in
-/-- Loop of `even_sym`: one `apply` per matched `/sym` pattern. -/
-partial def evenSymLoop : GrindTacticM Unit := do
-  let goal ← getMainGoal
-  match ← instantiateMVars (← goal.mvarId.getType) with
-  | `(expr/sym| Even 0) => evalGrindTactic (← `(grind| apply Even.zero))
-  | `(expr/sym| Even (?n + 2)) =>
-    -- `/sym` sees `Even 6` as `Even (4 + 2)`; the capture is the numeral `4`.
-    unless (← getNatValue? n).isSome do throwError "even_sym: symbolic argument {n}"
-    evalGrindTactic (← `(grind| apply Even.add_two))
-    evenSymLoop
-  | tgt => throwError "even_sym: cannot prove{indentExpr tgt}"
+open Lean.Elab.Tactic.Grind Lean.Elab.Tactic.Grind.MainGoal in
+/-- Loop of `even_sym`: one `applyDecl` per matched `/sym` pattern. -/
+def evenSymLoop : GrindTacticM Unit :=
+  whileGoals do
+    match ← getMainTarget with
+    | `(expr/sym| Even 0) => applyDecl ``Even.zero
+    | `(expr/sym| Even (?n + 2)) =>
+      -- `/sym` sees `Even 6` as `Even (4 + 2)`; the capture is the numeral `4`.
+      unless (← getNatValue? n).isSome do throwError "even_sym: symbolic argument {n}"
+      applyDecl ``Even.add_two
+    | tgt => throwError "even_sym: cannot prove{indentExpr tgt}"
 
 open Lean.Elab.Tactic.Grind in
 @[grind_tactic evenSym] def evalEvenSym : GrindTactic := fun _ => evenSymLoop

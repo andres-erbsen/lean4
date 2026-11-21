@@ -7,10 +7,11 @@ import Lean
 dispatches on the main goal with `` `(expr/sym| ...) `` patterns and drives `Sym` automation through
 the programmatic `GrindTacticM` helpers:
 
-- `whileGoals (headBeta := true)`, `andThenSubgoals`, `getMainTarget`, `intro1`;
+- `whileGoals`, `headBetaMainGoal`, `andThenSubgoals`, `getMainTarget`, `intro`, `exact`, `refine`,
+  `absurd`, `finish`;
 - `applyDecl`, `getOrCreateBackwardRule` + `applyBackwardRule`, `getOrCreateBackwardRuleFromTerm`;
-- `refl?`, `assumption?`, `firstHyp?`/`firstHyp`;
-- `simpMainGoal`/`simpGoal` with a persistent cache, plus the opt-in `Sym.Simp.simpExistsEq`;
+- `refl?`, `assumption?`, `firstHyp?`/`firstHyp`, `getHypType`;
+- `simpMainGoal` with a persistent cache, plus the opt-in `Sym.Simp.simpExistsEq`;
 - options via `declare_core_config_elab`.
 -/
 
@@ -46,7 +47,7 @@ def incs : Nat → Prog
   | k + 1 => .seq (.add 1) (incs k)
 
 section Solver
-open Lean Meta Elab Lean.Elab.Tactic.Grind
+open Lean Meta Elab Tactic.Grind MainGoal
 
 /-- `Sym.simp` methods: ground evaluation, then rewriting with `thms`. -/
 def mkMethods (thms : Array Name) : MetaM Sym.Simp.Methods := do
@@ -66,22 +67,16 @@ def byInvariant : GrindTacticM Unit := do
   let `(expr/sym| ?c ?a = true) ← getMainTarget | failure
   firstHyp fun h ty => do
     let `(expr/sym| ∀ m, $c m = true) := ty | failure
-    (← getMainGoal).mvarId.assign (mkApp h a)
-    replaceMainGoal []
+    exact (mkApp h a)
 
 /-- Prunes a newly introduced path condition `h` if a negated peer exists in the context. -/
-def prunePathHyp (h : FVarId) : GrindTacticM Unit := do
-  let g := (← getMainGoal).mvarId
-  let p ← g.withContext do instantiateMVars (← h.getType)
-  let tgt ← g.getType
-  discard <| firstHyp? (except := [.fvar h]) fun h' ty => do
+def prunePathHyp (h : Expr) : GrindTacticM Unit := do
+  let p ← getHypType h
+  discard <| firstHyp? (except := [h]) fun h' ty => do
     match (modulo := reducible) p, ty with
-    | `(¬ (?q : Prop)), `($q) =>
-      g.assign (← mkAbsurd tgt h' (.fvar h))
-    | _, `(¬ $p) =>
-      g.assign (← mkAbsurd tgt (.fvar h) h')
+    | `(¬ (?q : Prop)), `($q) => absurd h' h
+    | _, `(¬ $p) => absurd h h'
     | _, _ => failure
-    replaceMainGoal []
 
 def execSymCore (cfg : ExecSymConfig) : GrindTacticM Unit := do
   let evalM ← mkMethods #[``Nat.add_assoc, ``eq_self]
@@ -108,10 +103,11 @@ def execSymCore (cfg : ExecSymConfig) : GrindTacticM Unit := do
     if cfg.eager then discard <| simpMainGoal evalM (cacheKey? := cacheKey?)
   -- Path conditions: prune infeasible branches as soon as their hypothesis is introduced.
   let branch : GrindTacticM Unit := do
-    let (h, _) ← intro1
+    let h ← intro
     prunePathHyp h
   let seqRule ← getOrCreateBackwardRule ``Exec.seq_cps
-  whileGoals (headBeta := true) do
+  whileGoals do
+    headBetaMainGoal
     match (modulo := sym) ← getMainTarget with
     | `(Exec .skip _ _) => applyDecl ``Exec.skip
     | `(Exec (.seq _ _) _ _) => applyBackwardRule seqRule
@@ -120,22 +116,15 @@ def execSymCore (cfg : ExecSymConfig) : GrindTacticM Unit := do
     | `(Exec (.cond _ _ _) _ _) =>
       andThenSubgoals (applyDecl ``Exec.cond) branch branch
     | `(Exec ?p ?n ?post) =>
-      let goal ← getMainGoal
-      goal.mvarId.withContext do
-        let some f := p.getAppFn.constName? | throwError "exec_sym: cannot unfold{indentExpr p}"
-        let .step p' pf .. ← liftSymM <|
-          Sym.Simp.SimpM.run' (methods := ← getUnfoldMethods f) (Sym.Simp.simp p)
-          | throwError "exec_sym: cannot unfold{indentExpr p}"
-        let p' ← liftSymM (Sym.share p')
-        let g ← mkFreshExprSyntheticOpaqueMVar (← `(expr/sym| Exec $p' $n $post))
-        let prf := mkAppN (mkConst ``Exec.congr_prog) #[p, p', n, post, pf, g]
-        goal.mvarId.assign prf
-        replaceMainGoal [{ goal with mvarId := g.mvarId! }]
-    | `(∀ _, _) => discard intro1
+      let some f := p.getAppFn.constName? | throwError "exec_sym: cannot unfold{indentExpr p}"
+      let .step p' pf .. ← liftSymM <|
+        Sym.Simp.SimpM.run' (methods := ← getUnfoldMethods f) (Sym.Simp.simp p)
+        | throwError "exec_sym: cannot unfold{indentExpr p}"
+      refine `(expr/sym| @Exec.congr_prog $p $p' $n $post $pf ?_)
+    | `(∀ _, _) => discard intro
     | _ =>
-      match ← simpGoal (← getMainGoal) postM (cacheKey? := cacheKey?) with
-      | none => replaceMainGoal []
-      | some g => replaceMainGoal [g]; focus <| evalGrindTactic (← `(grind| finish))
+      unless ← simpMainGoal postM (cacheKey? := cacheKey?) do
+        finish
 
 /-- `sym => exec_sym (+cache) (+eager)` symbolically executes every `Exec` goal. -/
 syntax (name := execSym) "exec_sym" optConfig : grind
@@ -150,8 +139,7 @@ syntax (name := exactHyp) "exact_hyp" : grind
   let tgt ← getMainTarget
   let some () ← firstHyp? fun h ty => do
       let `(expr/sym| $tgt) := ty | failure
-      (← getMainGoal).mvarId.assign h
-      replaceMainGoal []
+      exact h
     | throwError "exact_hyp: no hypothesis matches{indentExpr tgt}"
 
 /-- `exec_rule t` applies the user-supplied rule `t` (resolved as a cached rule if an unshadowed
@@ -210,24 +198,23 @@ theorem manual (b : Bool) (n : Nat) (h₂ : ¬b = true → Exec (.add 2) n (· =
 
 section GrindWhileGoalsFocusRegression
 
-open Lean Meta Elab Lean.Elab.Tactic.Grind
+open Lean Meta Elab Tactic.Grind MainGoal
 
 -- Old behavior (`Q10`/`D1`): `Grind.whileGoals` left sibling goals exposed to `step`, breaking
 -- steps that check `(← getUnsolvedGoals).isEmpty` after solving the current subgoal.
--- New behavior: `Grind.whileGoals` focuses `[g]` per iteration and prepends `subgoals ++ gs`.
+-- New behavior: `whileGoals` focuses `[g]` per iteration and prepends `subgoals ++ gs`.
 
 scoped syntax (name := testGrindWhileFocus) "test_grind_while_focus" : grind
 
 @[grind_tactic testGrindWhileFocus] def evalTestGrindWhileFocus : GrindTactic := fun _ => do
   let seenEmpty ← IO.mkRef 0
-  whileGoals (headBeta := true) do
+  whileGoals do
+    headBetaMainGoal
     match (modulo := sym) ← getMainTarget with
     | `(_ ∧ _) =>
       applyDecl ``And.intro
     | `(True) =>
-      let g ← getMainGoal
-      g.mvarId.assign (mkConst ``True.intro)
-      replaceMainGoal []
+      exact (mkConst ``True.intro)
       if (← getUnsolvedGoals).isEmpty then
         seenEmpty.modify (· + 1)
     | tgt => throwError "unexpected sym goal{indentExpr tgt}"
