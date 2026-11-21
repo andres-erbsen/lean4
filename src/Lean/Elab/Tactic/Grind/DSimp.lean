@@ -5,7 +5,7 @@ Authors: Leonardo de Moura
 -/
 module
 prelude
-import Lean.Elab.Tactic.Grind.Basic
+public import Lean.Elab.Tactic.Grind.Basic
 import Lean.Elab.Tactic.Grind.DSimprocDSL
 import Lean.Meta.Sym.DSimp.Variant
 import Lean.Meta.Sym.DSimp.Reduce
@@ -69,28 +69,54 @@ def elabDSimpVariant (variantName : Name) (args : DSimpArgs) : GrindTacticM (Sym
   let post ← elabOptDSimproc v.post?
   return (← addDSimpArgs { pre, post } args, v.config)
 
-@[builtin_grind_tactic Parser.Tactic.Grind.symDSimp] def evalSymDSimp : GrindTactic := fun stx => withMainContext do
+def dsimpMainGoalCore (methods : Sym.DSimp.Methods) (config : Sym.DSimp.Config)
+    (cacheKey? : Option DSimpCacheKey) : GrindTacticM (Option Bool) := do
+  let goal ← getMainGoal
+  let dsimpState : Sym.DSimp.State ← match cacheKey? with
+    | some key => pure <| (← get).cache.dsimpState[key]?.getD {}
+    | none => pure {}
+  let (result, dsimpState) ← liftSymM <| goal.withContext do
+    Sym.DSimp.DSimpM.run (Sym.DSimp.dsimp (← goal.mvarId.getType)) methods config dsimpState
+  if let some key := cacheKey? then
+    modify fun s => { s with cache.dsimpState := s.cache.dsimpState.insert key dsimpState }
+  match result with
+  | .rfl _ => return none
+  | .step target' _ =>
+    if target'.isTrue then
+      goal.mvarId.assign (mkConst ``True.intro)
+      replaceMainGoal []
+      return some true
+    else
+      let decl ← goal.mvarId.getDecl
+      let mvarNew ← mkFreshExprMVarAt decl.lctx decl.localInstances target'
+        .syntheticOpaque decl.userName
+      goal.mvarId.assign mvarNew
+      replaceMainGoal [{ goal with mvarId := mvarNew.mvarId! }]
+      return some false
+
+namespace MainGoal
+
+/--
+Definitionally simplifies the main goal's target with `methods` and `config` (optionally
+threading a persistent cache under `cacheKey?`), updating the main goal. Returns `true` if the
+main goal was closed (`True`).
+-/
+public def dsimpMainGoal (methods : Sym.DSimp.Methods) (config : Sym.DSimp.Config := {})
+    (cacheKey? : Option Name := none) : GrindTacticM Bool := do
+  let key? := cacheKey?.map fun variant => { variant, args := {} : DSimpCacheKey }
+  return (← dsimpMainGoalCore methods config key?).getD false
+
+end MainGoal
+
+@[builtin_grind_tactic Parser.Tactic.Grind.symDSimp]
+def evalSymDSimp : GrindTactic := fun stx => withMainContext do
   ensureSym
   let `(grind| dsimp $[$variantId?]? $[[ $[$args],* ]]?) := stx | throwUnsupportedSyntax
   let variantName := variantId?.map (·.getId) |>.getD .anonymous
   let args ← elabDSimpArgs args
   let cacheKey : DSimpCacheKey := { variant := variantName, args }
-  let dsimpState := (← get).cache.dsimpState[cacheKey]?.getD {}
   let (methods, config) ← elabDSimpVariant variantName args
-  let goal ← getMainGoal
-  let (result, dsimpState) ← liftGrindM <| goal.withContext do
-    Sym.DSimp.DSimpM.run (Sym.DSimp.dsimp (← goal.mvarId.getType)) methods config dsimpState
-  modify fun s => { s with cache.dsimpState := s.cache.dsimpState.insert cacheKey dsimpState }
-  match result with
-  | .rfl _  => throwError "`Sym.dsimp` made no progress"
-  | .step target' _ =>
-    if target'.isTrue then
-      goal.mvarId.assign (mkConst ``True.intro)
-      replaceMainGoal []
-    else
-      let decl ← goal.mvarId.getDecl
-      let mvarNew ← mkFreshExprSyntheticOpaqueMVar target' decl.userName
-      goal.mvarId.assign mvarNew
-      replaceMainGoal [{ goal with mvarId := mvarNew.mvarId! }]
+  if (← dsimpMainGoalCore methods config (some cacheKey)).isNone then
+    throwError "`Sym.dsimp` made no progress"
 
 end Lean.Elab.Tactic.Grind

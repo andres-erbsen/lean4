@@ -546,39 +546,6 @@ def getMainTarget : TacticM Expr := do
 def withMainContext (x : TacticM α) : TacticM α := do
   (← getMainGoal).withContext x
 
-/--
-Runs `step` repeatedly until no unsolved goals remain. Each iteration checks for cancellation,
-focuses only the head goal so `step` cannot accidentally observe sibling goals, and prepends any
-resulting subgoals ahead of the remaining siblings before repeating.
--/
-def whileGoals (step : TacticM Unit) : TacticM Unit := do
-  while true do
-    let g :: gs ← getUnsolvedGoals | break
-    Core.checkSystem "Tactic.whileGoals"
-    setGoals [g]
-    step
-    let subgoals ← getUnsolvedGoals
-    setGoals (subgoals ++ gs)
-
-/--
-Runs `tac` on the main goal, then runs `first` focused on the first resulting subgoal and `rest`
-focused on each remaining one (skipping subgoals that `first` already solved). The resulting
-unsolved goals replace the main goal, in order.
--/
-def andThenSubgoals (tac : TacticM Unit) (first : TacticM Unit) (rest : TacticM Unit := pure ()) :
-    TacticM Unit := focus do
-  tac
-  let g :: gs ← getUnsolvedGoals | return
-  setGoals [g]
-  first
-  let mut acc := (← getUnsolvedGoals).toArray
-  for g in gs do
-    setGoals [g]
-    if (← getUnsolvedGoals).isEmpty then continue
-    rest
-    acc := acc ++ (← getUnsolvedGoals)
-  setGoals acc.toList
-
 /-- Evaluate `tac` at `mvarId`, and return the list of resulting subgoals. -/
 def evalTacticAt (tac : Syntax) (mvarId : MVarId) : TacticM (List MVarId) := do
   let gs ← getGoals
@@ -647,12 +614,24 @@ then set the new goals to be the resulting goal list.-/
 @[inline] def liftMetaFinishingTactic (tac : MVarId → MetaM Unit) : TacticM Unit :=
   liftMetaTactic fun g => do tac g; pure []
 
+/--
+Runs `tactic` and returns `some a` on success or `none` on failure, backtracking via
+`Tactic.tryCatchRestore` (which does not disable `recover`/`errToSorry` or restore info trees).
+For atomic speculative execution with full state and info-tree rollback, see
+`Lean.Elab.Tactic.MainGoal.tryCommit?`.
+-/
 def tryTactic? (tactic : TacticM α) : TacticM (Option α) := do
   try
     pure (some (← tactic))
   catch _ =>
     pure none
 
+/--
+Runs `tactic` and returns `true` on success or `false` on failure, backtracking via
+`Tactic.tryCatchRestore` (which does not disable `recover`/`errToSorry` or restore info trees).
+For atomic speculative execution with full state and info-tree rollback, see
+`Lean.Elab.Tactic.MainGoal.tryCommit`.
+-/
 def tryTactic (tactic : TacticM α) : TacticM Bool := do
   try
     discard tactic
@@ -663,7 +642,8 @@ def tryTactic (tactic : TacticM α) : TacticM Bool := do
   Use `parentTag` to tag untagged goals at `newGoals`.
   If there are multiple new untagged goals, they are named using `<parentTag>.<newSuffix>_<idx>` where `idx > 0`.
   If there is only one new untagged goal, then we just use `parentTag` -/
-def tagUntaggedGoals (parentTag : Name) (newSuffix : Name) (newGoals : List MVarId) : TacticM Unit := do
+def tagUntaggedGoals {m : Type → Type} [Monad m] [MonadMCtx m]
+    (parentTag : Name) (newSuffix : Name) (newGoals : List MVarId) : m Unit := do
   let mctx ← getMCtx
   let mut numAnonymous := 0
   for g in newGoals do

@@ -11,6 +11,7 @@ public import Lean.Elab.Open
 public import Lean.Elab.Eval
 public import Lean.Elab.SetOption
 public import Lean.Elab.Tactic.ElabTerm
+public import Lean.Elab.Tactic.MainGoal
 public import Lean.Elab.Do
 import Lean.Meta.Tactic.Replace
 import Lean.Elab.Tactic.RenameInaccessibles
@@ -309,13 +310,10 @@ partial def evalChoiceAux (choiceStx : Syntax) (i : Nat) : TacticM Unit :=
   | some msg => withRef stx[0] <| addRawTrace msg
 
 @[builtin_tactic Lean.Parser.Tactic.assumption] def evalAssumption : Tactic := fun _ =>
-  -- The `withAssignableSyntheticOpaque` is needed here to accommodate
-  -- `assumption` after `refine`.
-  -- See https://github.com/leanprover/lean4/issues/2361
-  liftMetaTactic fun mvarId => withAssignableSyntheticOpaque do mvarId.assumption; pure []
+  MainGoal.assumption
 
 @[builtin_tactic Lean.Parser.Tactic.contradiction] def evalContradiction : Tactic := fun _ =>
-  liftMetaTactic fun mvarId => do mvarId.contradiction; pure []
+  MainGoal.contradiction
 
 @[builtin_tactic Lean.Parser.Tactic.eqRefl] def evalRefl : Tactic := fun _ =>
   -- Allow assigning synthetic opaque so that it is as capable as `exact rfl`.
@@ -395,7 +393,7 @@ where
   let stxNew ← liftMacroM <| Term.expandMatchAltsIntoMatchTactic stx matchAlts
   withMacroExpansion stx stxNew <| evalTactic stxNew
 
-@[builtin_tactic «intros»] def evalIntros : Tactic := fun stx =>
+@[builtin_tactic Lean.Parser.Tactic.«intros»] def evalIntros : Tactic := fun stx =>
   match stx with
   | `(tactic| intros) => liftMetaTactic fun mvarId => do
     let (_, mvarId) ← mvarId.intros
@@ -412,8 +410,7 @@ where
 @[builtin_tactic Lean.Parser.Tactic.revert] def evalRevert : Tactic := fun stx =>
   match stx with
   | `(tactic| revert $hs*) => do
-     let (_, mvarId) ← (← getMainGoal).revert (← getFVarIds hs)
-     replaceMainGoal [mvarId]
+     discard <| MainGoal.revert ((← getFVarIds hs).map mkFVar)
   | _                     => throwUnsupportedSyntax
 
 @[builtin_tactic Lean.Parser.Tactic.clear] def evalClear : Tactic := fun stx =>
@@ -422,9 +419,7 @@ where
     let fvarIds ← getFVarIds hs
     let fvarIds ← withMainContext <| sortFVarIds fvarIds
     for fvarId in fvarIds.reverse do
-      withMainContext do
-        let mvarId ← (← getMainGoal).clear fvarId
-        replaceMainGoal [mvarId]
+      MainGoal.clear (mkFVar fvarId)
   | _ => throwUnsupportedSyntax
 
 @[builtin_tactic Lean.Parser.Tactic.clearValue] def evalClearValue : Tactic := fun stx => do
@@ -518,7 +513,7 @@ def forEachVar (hs : Array Syntax) (tac : MVarId → FVarId → MetaM MVarId) : 
   | _                     => throwUnsupportedSyntax
 
 @[builtin_tactic Lean.Parser.Tactic.substVars] def evalSubstVars : Tactic := fun _ =>
-  liftMetaTactic fun mvarId => return [← substVars mvarId]
+  MainGoal.substVars
 
 @[builtin_tactic Lean.Parser.Tactic.substEqs] def evalSubstEqs : Tactic := fun _ =>
   Elab.Tactic.liftMetaTactic1 (·.substEqs)
@@ -630,7 +625,7 @@ def evalCase : Tactic
   | `(tactic| rename_i $hs*) => do replaceMainGoal [← renameInaccessibles (← getMainGoal) hs]
   | _ => throwUnsupportedSyntax
 
-@[builtin_tactic «first»] partial def evalFirst : Tactic := fun stx => do
+@[builtin_tactic Lean.Parser.Tactic.«first»] partial def evalFirst : Tactic := fun stx => do
   let tacs := stx[1].getArgs
   if tacs.isEmpty then throwUnsupportedSyntax
   loop tacs 0
@@ -659,11 +654,11 @@ where
   | none    => throwIllFormedSyntax
   | some ms => IO.sleep ms.toUInt32
 
-@[builtin_tactic left] def evalLeft : Tactic := fun _stx => do
-  liftMetaTactic (fun g => g.nthConstructor `left 0 (some 2))
+@[builtin_tactic Lean.Parser.Tactic.left] def evalLeft : Tactic := fun _stx =>
+  MainGoal.left
 
-@[builtin_tactic right] def evalRight : Tactic := fun _stx => do
-  liftMetaTactic (fun g => g.nthConstructor `right 1 (some 2))
+@[builtin_tactic Lean.Parser.Tactic.right] def evalRight : Tactic := fun _stx =>
+  MainGoal.right
 
 @[builtin_tactic replace] def evalReplace : Tactic := fun stx => do
   match stx with

@@ -85,18 +85,30 @@ def evalGrindSeq : GrindTactic := fun stx =>
 
 open Meta Lean.Meta.Grind
 
-@[builtin_grind_tactic finish] def evalFinish : GrindTactic := fun stx => withMainContext do
+namespace MainGoal
+
+/--
+Attempts to close the main goal using `grind`'s solver (`Meta.Grind.solve`), throwing a formatted
+error if the goal cannot be closed.
+-/
+public def finish : GrindTacticM Unit := withMainContext do
+  let goal ← getMainGoal
+  if let some goal ← liftGrindM <| solve goal then
+    let params := (← read).params
+    let result ← liftGrindM do mkResult params (some goal)
+    throwError (← result.toErrorMessageData `finish)
+  else
+    replaceMainGoal []
+
+end MainGoal
+
+@[builtin_grind_tactic Parser.Tactic.Grind.finish]
+def evalFinish : GrindTactic := fun stx => withMainContext do
   let `(grind| finish $[$configItems]* $[only%$only]? $[[$params?,*]]?) := stx | throwUnsupportedSyntax
   withConfigItems configItems do
   let params := params?.getD {}
   withParams (← read).params params only.isSome do
-    let goal ← getMainGoal
-    if let some goal ← liftGrindM <| solve goal then
-      let params := (← read).params
-      let result ← liftGrindM do mkResult params (some goal)
-      throwError (← result.toErrorMessageData `finish)
-    else
-      replaceMainGoal []
+    MainGoal.finish
 
 /--
 Helper function to executing "check" tactics that return a flag indicating
@@ -299,7 +311,7 @@ def drainRawFacts : GrindTacticM Bool := do
   | .closed => return true
   | .subgoals => return false
 
-@[builtin_grind_tactic cases] def evalCases : GrindTactic := fun stx => do
+@[builtin_grind_tactic Parser.Tactic.Grind.cases] def evalCases : GrindTactic := fun stx => do
   let (anchor, ordinal) ← match stx with
     | `(grind| cases #$anchor:hexnum) => pure ((anchor : TSyntax `hexnum), 1)
     | `(grind| cases #$anchor:hexnum/$i:num) =>
@@ -386,7 +398,7 @@ def mkCasesSuggestions (candidates : Array SplitCandidateWithAnchor) (numDigits 
     withInfoContext (pure ()) mkInfo
     evalGrindTactic stx[1]
 
-@[builtin_grind_tactic allGoals] def evalAllGoals : GrindTactic := fun stx => do
+@[builtin_grind_tactic Parser.Tactic.Grind.allGoals] def evalAllGoals : GrindTactic := fun stx => do
   let goals ← getGoals
   let mut goalsNew := #[]
   let mut abort := false
@@ -417,7 +429,7 @@ def mkCasesSuggestions (candidates : Array SplitCandidateWithAnchor) (numDigits 
   withTacticInfoContext stx[1] do
   evalGrindTactic stx[2]
 
-@[builtin_grind_tactic anyGoals] def evalAnyGoals : GrindTactic := fun stx => do
+@[builtin_grind_tactic Parser.Tactic.Grind.anyGoals] def evalAnyGoals : GrindTactic := fun stx => do
   let goals ← getGoals
   let mut goalsNew := #[]
   let mut succeeded := false
@@ -507,7 +519,7 @@ where
     <| Tactic.withRecover recover <| evalTactic seq
   replaceMainGoal []
 
-@[builtin_grind_tactic «first»] partial def evalFirst : GrindTactic := fun stx => do
+@[builtin_grind_tactic Parser.Tactic.Grind.«first»] partial def evalFirst : GrindTactic := fun stx => do
   let `(grind| first $[($s:grindSeq)]*) := stx | throwUnsupportedSyntax
   loop s 0
 where

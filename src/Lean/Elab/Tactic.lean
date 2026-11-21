@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Elab.Tactic.Basic
+public import Lean.Elab.Tactic.Goals
 public import Lean.Elab.Tactic.ElabTerm
 public import Lean.Elab.Tactic.Induction
 public import Lean.Elab.Tactic.Generalize
@@ -62,3 +63,4 @@ public import Lean.Elab.Tactic.VCGen
 public import Lean.Elab.Tactic.Decide
 public import Lean.Elab.Tactic.Cbv
 public import Lean.Elab.Tactic.FirstHyp
+public import Lean.Elab.Tactic.MainGoal

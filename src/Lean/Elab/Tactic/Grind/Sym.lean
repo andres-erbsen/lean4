@@ -6,6 +6,7 @@ Authors: Leonardo de Moura
 module
 prelude
 public import Lean.Elab.Tactic.Grind.Basic
+public import Lean.Elab.Tactic.FirstHyp
 public import Lean.Meta.ExprPattern
 import Lean.Elab.Tactic.Grind.SimprocDSL
 import Lean.Meta.Sym.Grind
@@ -19,7 +20,6 @@ import Lean.Meta.Sym.Simp.Forall
 import Lean.Meta.Tactic.Apply
 import Lean.Elab.Tactic.Location
 import Lean.Elab.SyntheticMVars
-import Lean.Elab.Tactic.FirstHyp
 namespace Lean.Elab.Tactic.Grind
 open Meta
 
@@ -32,23 +32,165 @@ public instance (priority := low) {m : Type → Type v} [MonadLiftT GrindTacticM
     Meta.MonadSym m where
   liftSym x := liftM (liftSymM x)
 
-/-- Introduces one binder from the main goal, optionally internalizing it into the `grind`
-state, and updates the main goal. -/
-public def intro1 (internalize : Bool := false) : GrindTacticM (FVarId × Meta.Grind.Goal) := do
+/-- Lifts a `Sym.SymM Expr` argument directly via `liftSymM` in `GrindTacticM` primitives. -/
+public instance : Tactic.ExprArg GrindTacticM (Sym.SymM Expr) where
+  run := liftSymM
+
+/--
+Default `MonadSym` instance picking `Sym.SymM` when the target monad is undetermined (e.g.,
+inside `ExprArg` arguments such as ``exact `(expr/sym| ...)``).
+-/
+@[default_instance]
+public instance : Meta.MonadSym Sym.SymM where
+  liftSym := id
+
+/--
+Throws a `throwTacticEx` diagnostic if `e` contains any free variable not present in `g`'s
+local context.
+-/
+public def ensureNoStaleFVars (op : Name) (g : MVarId) (e : Expr) : MetaM Unit := do
+  if let some fv ← Tactic.findStaleFVar? g e then
+    throwTacticEx op g
+      m!"expression contains free variable `{mkFVar fv}` (`{fv.name}`) \
+        which is not in the goal's local context"
+
+/--
+Re-establishes `Sym` maximal sharing on `mvarId`'s target (via `Sym.preprocessExpr`), updating
+`mvarId` in place with `setType` when `target'` is structurally equal to the instantiated
+target or via `replaceTargetDefEq` otherwise. Sets metavariable kind to `.syntheticOpaque` when
+the target is a proposition, preserving `.natural` for data witness metavariables.
+-/
+public def reshareSubgoal (mvarId : MVarId) : GrindTacticM MVarId := do
+  let rawTarget ← mvarId.getType
+  let instTarget ← instantiateMVars rawTarget
+  let target' ← liftSymM <| Sym.preprocessExpr instTarget
+  let mvarId ←
+    if Sym.isSameExpr rawTarget target' then
+      pure mvarId
+    else if Expr.equal instTarget target' then
+      mvarId.setType target'
+      pure mvarId
+    else
+      mvarId.replaceTargetDefEq target'
+  if ← mvarId.withContext (Meta.isProp target') then
+    mvarId.setKind .syntheticOpaque
+  return mvarId
+
+namespace MainGoal
+
+export _root_.Lean.Elab.Tactic.MainGoal (
+  tryCommit? tryCommit try_ first solve1 progress allGoals anyGoals dispatch
+  andThenSubgoals whileGoals repeatAll onGoal
+  firstHyp? firstHyp forHyp getMainHyps hasHyp getHypType
+)
+
+/--
+Introduces one binder from the main goal using `name` (inaccessible binder-derived name when `_`
+or `.anonymous`), optionally internalizing pending hypotheses into the `grind` state, and
+returns the introduced hypothesis as an `Expr`.
+-/
+public def intro (name : Name := `_) (internalize : Bool := false) : GrindTacticM Expr := do
   let hygienic := tactic.hygienic.get (← getOptions)
   let goal ← getMainGoal
-  match (← liftSymM <| Grind.Goal.introN goal 1 hygienic) with
+  let res ← liftSymM do
+    if name == `_ || name.isAnonymous then
+      Grind.Goal.introN goal 1 hygienic
+    else
+      Grind.Goal.intros goal #[name] hygienic
+  match res with
   | .goal xs goal =>
-    let some fvarId := xs[0]? | throwError "`intro1` failed"
+    let some fvarId := xs[0]? | throwError "`intro` failed"
     let goal ← if internalize then liftGrindM <| Grind.Goal.internalizeAll goal else pure goal
     replaceMainGoal [goal]
-    return (fvarId, goal)
+    liftSymM <| Sym.share (mkFVar fvarId)
   | .failed => throwError "`intro` failed, no binders to introduce"
+
+/--
+Introduces `n` binders from the main goal, optionally internalizing pending hypotheses into the
+`grind` state, and returns the introduced hypotheses as `Expr`s.
+-/
+public def introN (n : Nat) (internalize : Bool := false) : GrindTacticM (Array Expr) := do
+  let hygienic := tactic.hygienic.get (← getOptions)
+  let goal ← getMainGoal
+  match (← liftSymM <| Grind.Goal.introN goal n hygienic) with
+  | .goal xs goal =>
+    let goal ← if internalize then liftGrindM <| Grind.Goal.internalizeAll goal else pure goal
+    replaceMainGoal [goal]
+    liftSymM <| xs.mapM fun fvarId => Sym.share (mkFVar fvarId)
+  | .failed => throwError "`introN` failed, fewer than {n} binders to introduce"
+
+/--
+Introduces all leading binders from the main goal, optionally internalizing pending hypotheses
+into the `grind` state, and returns the introduced hypotheses as `Expr`s.
+-/
+public def intros (internalize : Bool := false) : GrindTacticM (Array Expr) := do
+  let hygienic := tactic.hygienic.get (← getOptions)
+  let goal ← getMainGoal
+  match (← liftSymM <| Grind.Goal.intros goal #[] hygienic) with
+  | .goal xs goal =>
+    let goal ← if internalize then liftGrindM <| Grind.Goal.internalizeAll goal else pure goal
+    replaceMainGoal [goal]
+    liftSymM <| xs.mapM fun fvarId => Sym.share (mkFVar fvarId)
+  | .failed =>
+    if internalize then
+      let goal ← liftGrindM <| Grind.Goal.internalizeAll goal
+      replaceMainGoal [goal]
+    return #[]
+
+def introNWithNames (n : Nat) (names : List Name) (internalize : Bool) :
+    GrindTacticM (Array Expr) := do
+  if names.isEmpty then
+    introN n (internalize := internalize)
+  else
+    let hygienic := tactic.hygienic.get (← getOptions)
+    let goal ← getMainGoal
+    let given := names.take n |>.toArray
+    match (← liftSymM <| Grind.Goal.intros goal given hygienic) with
+    | .goal xs goal =>
+      let goal ← if internalize then liftGrindM <| Grind.Goal.internalizeAll goal else pure goal
+      replaceMainGoal [goal]
+      let mut acc ← liftSymM <| xs.mapM fun fvarId => Sym.share (mkFVar fvarId)
+      if acc.size < n then
+        let rest ← introN (n - acc.size) (internalize := internalize)
+        acc := acc ++ rest
+      return acc
+    | .failed =>
+      if n == 0 then return #[]
+      throwError "`introN` failed, fewer than {n} binders to introduce"
+
+/--
+Introduces one binder via `intro` and executes `k` in the resulting main goal's local context
+with the introduced hypothesis.
+-/
+public def withIntro (k : Expr → GrindTacticM α) (name : Name := `_)
+    (internalize : Bool := false) : GrindTacticM α := do
+  let h ← intro name (internalize := internalize)
+  withMainContext (k h)
+
+/--
+Introduces `n` binders (using optional `names`, with remaining binders named hygienically) and
+executes `k` in the resulting main goal's local context with the introduced hypotheses.
+-/
+public def withIntroN (n : Nat) (k : Array Expr → GrindTacticM α) (names : List Name := [])
+    (internalize : Bool := false) : GrindTacticM α := do
+  let hs ← introNWithNames n names internalize
+  withMainContext (k hs)
+
+/--
+Introduces all leading binders via `intros` and executes `k` in the resulting main goal's local
+context with the introduced hypotheses.
+-/
+public def withIntros (k : Array Expr → GrindTacticM α) (internalize : Bool := false) :
+    GrindTacticM α := do
+  let hs ← intros (internalize := internalize)
+  withMainContext (k hs)
+
+end MainGoal
 
 def evalIntroCore (internalize : Bool) (ids : TSyntaxArray `Lean.binderIdent) : GrindTacticM Unit := do
   ensureSym
   if ids.isEmpty then
-    discard <| intro1 internalize
+    discard <| MainGoal.intro (internalize := internalize)
     return
   let hygienic := tactic.hygienic.get (← getOptions)
   let goal ← getMainGoal
@@ -71,13 +213,9 @@ def evalIntroCore (internalize : Bool) (ids : TSyntaxArray `Lean.binderIdent) : 
 
 def evalIntrosCore (internalize : Bool) : GrindTacticM Unit := do
   ensureSym
-  let hygienic := tactic.hygienic.get (← getOptions)
-  let goal ← getMainGoal
-  match (← liftSymM <| Grind.Goal.intros goal #[] hygienic) with
-  | .goal _ goal =>
-    let goal ← if internalize then liftGrindM <| Grind.Goal.internalizeAll goal else pure goal
-    replaceMainGoal [goal]
-  | .failed => throwError "`intros` failed"
+  let xs ← MainGoal.intros internalize
+  if xs.isEmpty then
+    throwError "`intros` failed"
 
 @[builtin_grind_tactic Parser.Tactic.Grind.symIntros] def evalSymIntros : GrindTactic := fun stx => do
   match stx with
@@ -141,6 +279,8 @@ public def applyBackwardRule (rule : Sym.BackwardRule) : GrindTacticM Unit := do
 public def applyDecl (declName : Name) : GrindTacticM Unit := do
   applyBackwardRule (← getOrCreateBackwardRule declName)
 
+namespace MainGoal
+
 /-- Attempts to close the main goal by reflexivity (`Eq.refl`). Returns `true` on success. -/
 public def refl? : GrindTacticM Bool := do
   let goal ← getMainGoal
@@ -151,8 +291,10 @@ public def refl? : GrindTacticM Bool := do
     | _ => failure
   return res.isSome
 
-/-- Attempts to close the main goal using a matching hypothesis in the local context.
-Returns `true` on success. -/
+/--
+Attempts to close the main goal using a matching hypothesis in the local context (searching
+newest to oldest via `isDefEq`). Returns `true` on success.
+-/
 public def assumption? : GrindTacticM Bool := do
   let goal ← getMainGoal
   if ← goal.assumption then
@@ -160,123 +302,84 @@ public def assumption? : GrindTacticM Bool := do
     return true
   return false
 
-/--
-Runs `step` repeatedly until no unsolved goals remain. Each iteration checks for cancellation and
-focuses only the head goal (applying `headBetaMainGoal` if `headBeta` is `true`) before prepending
-any resulting subgoals ahead of the remaining siblings.
--/
-public def whileGoals (step : GrindTacticM Unit) (headBeta : Bool := false) :
-    GrindTacticM Unit := do
-  while true do
-    let g :: gs ← getUnsolvedGoals | break
-    Core.checkSystem "Grind.whileGoals"
-    setGoals [g]
-    if headBeta then headBetaMainGoal
-    step
-    let subgoals ← getUnsolvedGoals
-    setGoals (subgoals ++ gs)
-
-/--
-Runs `tac` on the main goal, then runs `first` focused on the first resulting subgoal and `rest`
-focused on each remaining one (skipping subgoals that `first` already solved). The resulting
-unsolved goals replace the main goal, in order.
--/
-public def andThenSubgoals (tac : GrindTacticM Unit) (first : GrindTacticM Unit)
-    (rest : GrindTacticM Unit := pure ()) : GrindTacticM Unit := focus do
-  tac
-  let g :: gs ← getUnsolvedGoals | return
-  setGoals [g]
-  first
-  let mut acc := (← getUnsolvedGoals).toArray
-  for g in gs do
-    setGoals [g]
-    if (← getUnsolvedGoals).isEmpty then continue
-    rest
-    acc := acc ++ (← getUnsolvedGoals)
-  setGoals acc.toList
-
-def firstHypCore (f : Expr → Expr → GrindTacticM α)
-    (reverse : Bool := true) (except : List Expr := [])
-    (collectErr : Bool := false) : GrindTacticM (Option α × Option MessageData) :=
-  Term.withoutTacticIncrementality true <| Term.withoutErrToSorry <| withoutRecover do
-    (← getMainGoal).mvarId.withContext do
-      let hyps ← (Meta.localHypTypes (reverse := reverse) (except := except) :
-        MetaM (Array (Expr × Expr)))
-      let mut lastErr? : Option MessageData := none
-      for (h, ty) in hyps do
-        let s ← Grind.saveState
-        let msgsBefore ← if collectErr then (·.toArray.size) <$> Core.getMessageLog else pure 0
-        -- Use non-backtracking `Grind.tryCatch` so `MessageLog` keeps errors until restore.
-        match ← Grind.tryCatch (Except.ok <$> f h ty) (fun ex => return Except.error ex) with
-        | .ok res => return (some res, none)
-        | .error ex =>
-          if collectErr then
-            if let some msg ← Tactic.firstHypInnerError? ex msgsBefore then
-              lastErr? := some msg
-          s.restore (restoreInfo := true)
-      return (none, lastErr?)
-
-/--
-Try `f h ty` on each non-implementation-detail hypothesis `(h, ty)` of the main goal and return
-the first succeeding result `some r`.
-
-Hypotheses are tried newest first by default (`reverse := true`); pass `reverse := false` for
-oldest first. Free variables listed in `except` are skipped, and assigned metavariables in `ty`
-are instantiated before `f` is invoked inside the main goal's local context.
-
-Execution runs inside `Term.withoutTacticIncrementality true`, `Term.withoutErrToSorry`, and
-`withoutRecover`. If an arm fails, `Grind.SavedState` is atomically rolled back with
-`restoreInfo := true` before trying the next hypothesis. Returns `none` if no hypothesis succeeds.
--/
-public def firstHyp? (f : Expr → Expr → GrindTacticM α)
-    (reverse : Bool := true) (except : List Expr := []) : GrindTacticM (Option α) :=
-  (·.1) <$> firstHypCore f (reverse := reverse) (except := except) (collectErr := false)
-
-/--
-Like `Lean.Elab.Tactic.Grind.firstHyp?`, but throws `"firstHyp: no hypothesis matched"` (appending
-the last non-`failure` inner error if any attempt threw one) if no hypothesis succeeds.
--/
-public def firstHyp (f : Expr → Expr → GrindTacticM α)
-    (reverse : Bool := true) (except : List Expr := []) : GrindTacticM α := do
-  match ← firstHypCore f (reverse := reverse) (except := except) (collectErr := true) with
-  | (some a, _)        => return a
-  | (none, some err)   => throwError "firstHyp: no hypothesis matched (last error: {err})"
-  | (none, none)       => throwError "firstHyp: no hypothesis matched"
+end MainGoal
 
 @[builtin_grind_tactic Parser.Tactic.Grind.symApply] def evalSymApply : GrindTactic := fun stx => do
   ensureSym
   let `(grind| apply $term:term) := stx | throwUnsupportedSyntax
   applyBackwardRule (← getOrCreateBackwardRuleFromTerm term)
 
-@[builtin_grind_tactic Parser.Tactic.Grind.symInternalize] def evalSymInternalize : GrindTactic := fun stx => do
-  ensureSym
+namespace MainGoal
+
+/--
+Internalizes the next `num` pending hypotheses from the main goal's local context into the
+`grind` state.
+-/
+public def internalize (num : Nat := 1) : GrindTacticM Unit := do
   let goal ← getMainGoal
-  let num := if stx[1].isNone then 1 else stx[1][0].toNat
   let goal ← liftGrindM <| Grind.Goal.internalize goal num
   replaceMainGoal [goal]
 
-@[builtin_grind_tactic Parser.Tactic.Grind.symInternalizeAll] def evalSymInternalizeAll : GrindTactic := fun _ => do
-  ensureSym
+/--
+Internalizes all pending hypotheses from the main goal's local context into the `grind` state.
+-/
+public def internalizeAll : GrindTacticM Unit := do
   let goal ← getMainGoal
   let goal ← liftGrindM <| Grind.Goal.internalizeAll goal
   replaceMainGoal [goal]
 
-@[builtin_grind_tactic Parser.Tactic.Grind.symByContra] def evalSymByContra : GrindTactic := fun _ => do
-  ensureSym
+/--
+Applies proof by contradiction to the main goal (applying `exfalso` first if the target is not a
+proposition), introduces the negated hypothesis via `Sym.introN`, internalizes it into the `grind`
+state, and returns the introduced hypothesis as an `Expr`.
+-/
+public def byContra : GrindTacticM Expr := commitGrindIfNoEx do
   let goal ← getMainGoal
-  let target ← goal.mvarId.getType
-  if target.isFalse then
-    throwError "`by_contra` failed, target is already `False`"
-  -- If target is not a proposition, apply exfalso first
-  let mvarId ← if (← isProp target) then pure goal.mvarId else goal.mvarId.exfalso
-  let some mvarId ← mvarId.byContra?
-    | throwError "`by_contra` failed"
-  -- byContra? produces `⊢ ¬target → False`, introduce the negated hypothesis
-  let (_, mvarId) ← mvarId.intro1
-  let goal := { goal with mvarId }
-  -- Internalize the negated hypothesis so the E-graph can detect contradictions
-  let goal ← liftGrindM <| Grind.Goal.internalizeAll goal
-  replaceMainGoal [goal]
+  let mvarId ← goal.mvarId.withContext do
+    let target ← goal.mvarId.getType
+    if target.isFalse then
+      throwError "`by_contra` failed, target is already `False`"
+    -- If target is not a proposition, apply exfalso first
+    let mvarId ← if (← isProp target) then pure goal.mvarId else goal.mvarId.exfalso
+    let some mvarId ← mvarId.byContra?
+      | throwError "`by_contra` failed"
+    return mvarId
+  let mvarId ← reshareSubgoal mvarId
+  let hygienic := tactic.hygienic.get (← getOptions)
+  match (← liftSymM <| Grind.Goal.introN { goal with mvarId } 1 hygienic) with
+  | .goal xs goal =>
+    let some fvarId := xs[0]? | throwError "`by_contra` failed"
+    -- Internalize the negated hypothesis so the E-graph can detect contradictions
+    let goal ← liftGrindM <| Grind.Goal.internalizeAll goal
+    replaceMainGoal [goal]
+    liftSymM <| Sym.share (mkFVar fvarId)
+  | .failed => throwError "`by_contra` failed"
+
+/--
+Applies `byContra` to the main goal and executes `k` in the resulting main goal's local context
+with the introduced negated hypothesis.
+-/
+public def withByContra (k : Expr → GrindTacticM α) : GrindTacticM α := do
+  let h ← byContra
+  withMainContext (k h)
+
+end MainGoal
+
+@[builtin_grind_tactic Parser.Tactic.Grind.symInternalize]
+def evalSymInternalize : GrindTactic := fun stx => do
+  ensureSym
+  let num := if stx[1].isNone then 1 else stx[1][0].toNat
+  MainGoal.internalize num
+
+@[builtin_grind_tactic Parser.Tactic.Grind.symInternalizeAll]
+def evalSymInternalizeAll : GrindTactic := fun _ => do
+  ensureSym
+  MainGoal.internalizeAll
+
+@[builtin_grind_tactic Parser.Tactic.Grind.symByContra]
+def evalSymByContra : GrindTactic := fun _ => do
+  ensureSym
+  discard MainGoal.byContra
 
 section
 open Sym.Simp
@@ -382,6 +485,8 @@ public def simpGoal (goal : Meta.Grind.Goal) (methods : Sym.Simp.Methods)
   | .noProgress => return some goal
   | .goal mvarId => return some { goal with mvarId }
 
+namespace MainGoal
+
 /--
 Simplifies the main goal's target with `methods` and `config` (optionally threading a persistent
 cache under `cacheKey?`), updating the main goal. Returns `true` if the main goal was closed.
@@ -395,6 +500,12 @@ public def simpMainGoal (methods : Sym.Simp.Methods) (config : Sym.Simp.Config :
     if goal'.mvarId != goal.mvarId then
       replaceMainGoal [goal']
     return false
+
+end MainGoal
+
+export MainGoal (
+  firstHyp? firstHyp whileGoals andThenSubgoals refl? assumption? simpMainGoal
+)
 
 @[builtin_grind_tactic Parser.Tactic.Grind.symSimp] def evalSymSimp : GrindTactic := fun stx => withMainContext do
   ensureSym

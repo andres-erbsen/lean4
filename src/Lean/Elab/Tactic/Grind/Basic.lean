@@ -5,7 +5,7 @@ Authors: Leonardo de Moura
 -/
 module
 prelude
-public import Lean.Elab.Tactic.Basic
+public import Lean.Elab.Tactic.Goals
 public import Lean.Meta.Tactic.Grind.Main
 import Lean.Meta.Tactic.Grind.Intro
 import Lean.Elab.DeprecatedSyntax.Basic
@@ -276,6 +276,37 @@ instance : MonadExcept Exception GrindTacticM where
 /-- Execute `x` with error recovery disabled -/
 def withoutRecover (x : GrindTacticM α) : GrindTacticM α :=
   withReader (fun ctx => { ctx with recover := false }) x
+
+instance : MonadGoals GrindTacticM Goal where
+  mvarId g := g.mvarId
+  getUnsolvedGoals := Grind.getUnsolvedGoals
+  setGoals := Grind.setGoals
+  tryAtomic x :=
+    Term.withoutTacticIncrementality true <| Term.withoutErrToSorry <| withoutRecover do
+      let s ← Grind.saveState
+      -- Use non-backtracking `Grind.tryCatch` so `MessageLog` keeps errors until restore.
+      match ← Grind.tryCatch (Except.ok <$> x) (fun ex => return Except.error ex) with
+      | .ok a => return .ok a
+      | .error ex =>
+        let msgsBefore := s.term.meta.core.messages.unreported.size
+        let msg? ← _root_.Lean.Elab.Tactic.extractInnerError? ex msgsBefore
+        s.restore (restoreInfo := true)
+        return .error { ex, msg? }
+
+/--
+Runs `x` atomically: if `x` throws, rolls back `Grind.SavedState` with `restoreInfo := true`
+(preserving `Core.getMessageLog` when `isAbortTacticException ex`) and rethrows `ex`.
+-/
+def commitGrindIfNoEx {α : Type} (x : GrindTacticM α) : GrindTacticM α := do
+  let s ← Grind.saveState
+  Grind.tryCatch x fun ex => do
+    if isAbortTacticException ex then
+      let msgLog ← Core.getMessageLog
+      s.restore (restoreInfo := true)
+      Core.setMessageLog msgLog
+    else
+      s.restore (restoreInfo := true)
+    throw ex
 
 /--
 Like `throwErrorAt`, but, if recovery is enabled, logs the error instead.
