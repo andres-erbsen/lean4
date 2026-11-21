@@ -96,6 +96,7 @@ def exact {α : Type} [ExprArg TacticM α] (e : α) (check : Bool := true)
     unless allowMVars do
       if e.hasExprMVar then
         throwTacticEx `exact g m!"resulting expression contains metavariables{indentExpr e}"
+    g.checkNotAssigned `exact
     checkedAssignMain `exact g e
     replaceMainGoal []
 
@@ -552,9 +553,11 @@ def exfalso : TacticM Unit := do
 
 /--
 Closes the current main goal from a proof `pf : False` (evaluated in the main goal's local
-context via `ExprArg`) using `False.elim`.
+context via `ExprArg`) using `False.elim`. Rejects unassigned metavariables in `pf` unless
+`allowMVars` is `true`.
 -/
-def exfalsoWith {α : Type} [ExprArg TacticM α] (pf : α) : TacticM Unit := do
+def exfalsoWith {α : Type} [ExprArg TacticM α] (pf : α)
+    (allowMVars : Bool := false) : TacticM Unit := do
   commitTacticIfNoEx <| withMainContext do
     let g ← getMainGoal
     g.checkNotAssigned `exfalsoWith
@@ -564,14 +567,20 @@ def exfalsoWith {α : Type} [ExprArg TacticM α] (pf : α) : TacticM Unit := do
     unless ← withAssignableSyntheticOpaque <| isDefEq pfType (mkConst ``False) do
       Term.throwTypeMismatchError none (mkConst ``False) pfType pf
     let pf ← instantiateMVars pf
+    unless allowMVars do
+      if pf.hasExprMVar then
+        throwTacticEx `exfalsoWith g
+          m!"resulting expression contains metavariables{indentExpr pf}"
+    g.checkNotAssigned `exfalsoWith
     let val ← mkFalseElim (← g.getType) pf
     checkedAssignMain `exfalsoWith g val
     replaceMainGoal []
 
 /--
-Closes the current main goal from `h : p` and `hn : ¬p` (or `p → False`) using `absurd`.
+Closes the current main goal from `h : p` and `hn : ¬p` (or `p → False`) where `p : Prop`
+using `absurd`. Rejects unassigned metavariables in `h`/`hn` unless `allowMVars` is `true`.
 -/
-def absurd (h hn : Expr) : TacticM Unit := do
+def absurd (h hn : Expr) (allowMVars : Bool := false) : TacticM Unit := do
   commitTacticIfNoEx <| withMainContext do
     let g ← getMainGoal
     g.checkNotAssigned `absurd
@@ -579,13 +588,23 @@ def absurd (h hn : Expr) : TacticM Unit := do
     let hn ← instantiateMVars hn
     ensureNoStaleFVars `absurd g h
     ensureNoStaleFVars `absurd g hn
-    let p ← inferType h
-    let hnType ← inferType hn
+    let p ← instantiateMVars (← inferType h)
+    unless ← Meta.isProp p do
+      throwTacticEx `absurd g m!"proposition expected for hypothesis type{indentExpr p}"
+    let hnType ← instantiateMVars (← inferType hn)
     let some p' ← matchNot? hnType
       | throwTacticEx `absurd g
           m!"expected negation or implication to `False`, got{indentExpr hnType}"
     unless ← withAssignableSyntheticOpaque <| isDefEq p p' do
       Term.throwTypeMismatchError none p' p h
+    let h ← instantiateMVars h
+    let hn ← instantiateMVars hn
+    unless allowMVars do
+      if h.hasExprMVar then
+        throwTacticEx `absurd g m!"resulting expression contains metavariables{indentExpr h}"
+      if hn.hasExprMVar then
+        throwTacticEx `absurd g m!"resulting expression contains metavariables{indentExpr hn}"
+    g.checkNotAssigned `absurd
     let val ← mkAbsurd (← g.getType) h hn
     checkedAssignMain `absurd g val
     replaceMainGoal []

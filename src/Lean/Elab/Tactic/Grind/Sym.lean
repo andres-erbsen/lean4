@@ -57,13 +57,15 @@ public def ensureNoStaleFVars (op : Name) (g : MVarId) (e : Expr) : MetaM Unit :
 /--
 Re-establishes `Sym` maximal sharing on `mvarId`'s target (via `Sym.preprocessExpr`), updating
 `mvarId` in place with `setType` when `target'` is structurally equal to the instantiated
-target or via `replaceTargetDefEq` otherwise. Sets metavariable kind to `.syntheticOpaque` when
-the target is a proposition, preserving `.natural` for data witness metavariables.
+target or allocating a replacement metavariable otherwise. Sets metavariable kind to
+`.syntheticOpaque` when the target is a proposition, preserving `.natural` for data witness
+metavariables.
 -/
 public def reshareSubgoal (mvarId : MVarId) : GrindTacticM MVarId := do
   let rawTarget ← mvarId.getType
   let instTarget ← instantiateMVars rawTarget
   let target' ← liftSymM <| Sym.preprocessExpr instTarget
+  let isPropTarget ← mvarId.withContext (Meta.isProp target')
   let mvarId ←
     if Sym.isSameExpr rawTarget target' then
       pure mvarId
@@ -71,8 +73,14 @@ public def reshareSubgoal (mvarId : MVarId) : GrindTacticM MVarId := do
       mvarId.setType target'
       pure mvarId
     else
-      mvarId.replaceTargetDefEq target'
-  if ← mvarId.withContext (Meta.isProp target') then
+      let mvarDecl ← mvarId.getDecl
+      let kind := if isPropTarget then .syntheticOpaque else mvarDecl.kind
+      let mvarNew ← mkFreshExprMVarAt mvarDecl.lctx mvarDecl.localInstances
+        target' kind mvarDecl.userName
+      let newVal ← mvarId.withContext <| mkExpectedTypeHint mvarNew instTarget
+      mvarId.assign newVal
+      pure mvarNew.mvarId!
+  if isPropTarget then
     mvarId.setKind .syntheticOpaque
   return mvarId
 
@@ -138,25 +146,33 @@ public def intros (internalize : Bool := false) : GrindTacticM (Array Expr) := d
     return #[]
 
 def introNWithNames (n : Nat) (names : List Name) (internalize : Bool) :
-    GrindTacticM (Array Expr) := do
+    GrindTacticM (Array Expr) := commitGrindIfNoEx do
+  if n == 0 then
+    return #[]
   if names.isEmpty then
-    introN n (internalize := internalize)
-  else
-    let hygienic := tactic.hygienic.get (← getOptions)
-    let goal ← getMainGoal
-    let given := names.take n |>.toArray
-    match (← liftSymM <| Grind.Goal.intros goal given hygienic) with
-    | .goal xs goal =>
-      let goal ← if internalize then liftGrindM <| Grind.Goal.internalizeAll goal else pure goal
-      replaceMainGoal [goal]
-      let mut acc ← liftSymM <| xs.mapM fun fvarId => Sym.share (mkFVar fvarId)
-      if acc.size < n then
-        let rest ← introN (n - acc.size) (internalize := internalize)
-        acc := acc ++ rest
-      return acc
+    return ← introN n (internalize := internalize)
+  let hygienic := tactic.hygienic.get (← getOptions)
+  let mut goal ← getMainGoal
+  let mut fvars : Array FVarId := #[]
+  let mut rem := names
+  for _ in [0 : n] do
+    let name := rem.headD `_
+    rem := rem.tailD []
+    let res ← liftSymM do
+      if name == `_ || name.isAnonymous then
+        Grind.Goal.introN goal 1 hygienic
+      else
+        Grind.Goal.intros goal #[name] hygienic
+    match res with
+    | .goal xs goal' =>
+      fvars := fvars ++ xs
+      goal := goal'
     | .failed =>
-      if n == 0 then return #[]
       throwError "`introN` failed, fewer than {n} binders to introduce"
+  if internalize then
+    goal ← liftGrindM <| Grind.Goal.internalizeAll goal
+  replaceMainGoal [goal]
+  liftSymM <| fvars.mapM fun fvarId => Sym.share (mkFVar fvarId)
 
 /--
 Introduces one binder via `intro` and executes `k` in the resulting main goal's local context
@@ -297,7 +313,7 @@ newest to oldest via `isDefEq`). Returns `true` on success.
 -/
 public def assumption? : GrindTacticM Bool := do
   let goal ← getMainGoal
-  if ← goal.assumption then
+  if ← withAssignableSyntheticOpaque goal.assumption then
     replaceMainGoal []
     return true
   return false

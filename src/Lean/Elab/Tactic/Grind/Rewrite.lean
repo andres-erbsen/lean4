@@ -57,7 +57,7 @@ public def rwTarget [Tactic.ExprArg GrindTacticM α] (eq : α) (symm : Bool := f
   commitGrindIfNoEx do
     let goal ← getMainGoal
     let mvarCounterSaved := (← getMCtx).mvarCounter
-    let heq ← goal.withContext <| Tactic.ExprArg.run eq
+    let heq ← goal.withContext do instantiateMVars (← Tactic.ExprArg.run eq)
     rwTargetCore heq symm mvarCounterSaved allowMVars cfg
 
 end MainGoal

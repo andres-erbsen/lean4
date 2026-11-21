@@ -292,6 +292,8 @@ instance : MonadGoals GrindTacticM Goal where
         let msg? ← _root_.Lean.Elab.Tactic.extractInnerError? ex msgsBefore
         s.restore (restoreInfo := true)
         return .error { ex, msg? }
+  goalStateEq g1 g2 :=
+    g1.nextDeclIdx == g2.nextDeclIdx && g1.inconsistent == g2.inconsistent
 
 /--
 Runs `x` atomically: if `x` throws, rolls back `Grind.SavedState` with `restoreInfo := true`

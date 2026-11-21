@@ -965,4 +965,46 @@ example : True ∧ True := by
 
 end BothNamespaces
 
+/-! ## 5. Audit regression tests (`firstHyp` isolation & iterative `repeatAll`) -/
+
+section AuditRegressions
+open Lean.Elab.Tactic MainGoal
+
+-- `firstHyp` / `firstHyp?` isolate `[g]` so sibling goals are neither visible nor clobbered.
+elab "test_firstHyp_isolates_siblings" : tactic => do
+  let gs0 ← getUnsolvedGoals
+  unless gs0.length == 2 do
+    throwError "expected 2 goals, got {gs0.length}"
+  let found ← firstHyp? fun h ty => do
+    let gsInner ← getUnsolvedGoals
+    unless gsInner.length == 1 do
+      throwError "expected 1 isolated goal inside firstHyp?, got {gsInner.length}"
+    if ty == mkConst ``True then
+      let g ← getMainGoal
+      g.assign h
+      replaceMainGoal []
+      return true
+    else
+      failure
+  unless found == some true do
+    throwError "expected firstHyp? to succeed"
+  let gs1 ← getUnsolvedGoals
+  unless gs1.length == 1 do
+    throwError "expected sibling goal preserved after firstHyp?, got {gs1.length}"
+
+example (_ : False → True) (ht : True) : True ∧ True := by
+  constructor
+  test_firstHyp_isolates_siblings
+  exact ht
+
+-- `repeatAll` iterates without stack recursion even for thousands of no-op steps.
+elab "test_repeatAll_iterative" : tactic => do
+  repeatAll (pure ()) (maxIters := 5000)
+  closeWithTrueIntroTactic
+
+example : True := by
+  test_repeatAll_iterative
+
+end AuditRegressions
+
 end TacticGoalsTest

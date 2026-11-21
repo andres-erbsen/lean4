@@ -88,8 +88,12 @@ def dsimpMainGoalCore (methods : Sym.DSimp.Methods) (config : Sym.DSimp.Config)
       return some true
     else
       let decl ← goal.mvarId.getDecl
+      let kind ← if ← goal.mvarId.withContext (Meta.isProp target') then
+        pure .syntheticOpaque
+      else
+        pure decl.kind
       let mvarNew ← mkFreshExprMVarAt decl.lctx decl.localInstances target'
-        .syntheticOpaque decl.userName
+        kind decl.userName
       goal.mvarId.assign mvarNew
       replaceMainGoal [{ goal with mvarId := mvarNew.mvarId! }]
       return some false

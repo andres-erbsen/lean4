@@ -601,4 +601,41 @@ example : True := by
     unless hasSubstr msg "No goals to be solved" do
       throwError "expected 'No goals to be solved', got: {msg}"
 
+/-! ## 12. Audit regressions (`absurd` `isProp` check & `exfalsoWith`/`absurd` mvar guard) -/
+
+example (n : Nat) (hn : Nat → False) : False := by
+  run_tac do
+    let h ← withMainContext <| pure (mkFVar (((← getLCtx).findFromUserName? `n).get!.fvarId))
+    let hfn ← withMainContext <| pure (mkFVar (((← getLCtx).findFromUserName? `hn).get!.fvarId))
+    let msg ← Tactic.tryCatch
+      (do absurd h hfn; pure "")
+      (fun ex => ex.toMessageData.toString)
+    unless hasSubstr msg "proposition expected" do
+      throwError "expected non-Prop absurd rejection, got: {msg}"
+    exact (mkApp hfn h)
+
+example (hf : False) : True := by
+  run_tac do
+    let m ← withMainContext <| mkFreshExprMVar (some (mkConst ``False))
+    let msg ← Tactic.tryCatch
+      (do exfalsoWith m; pure "")
+      (fun ex => ex.toMessageData.toString)
+    unless hasSubstr msg "metavariables" do
+      throwError "expected exfalsoWith mvar rejection, got: {msg}"
+    let hfv := (← (← getMainGoal).getDecl).lctx.findFromUserName? `hf |>.get!.fvarId
+    exfalsoWith (mkFVar hfv)
+
+example (p : Prop) (hp : p) (hnp : ¬p) : True := by
+  run_tac do
+    let m ← withMainContext <| mkFreshExprMVar (some (mkFVar
+      ((← (← getMainGoal).getDecl).lctx.findFromUserName? `p |>.get!.fvarId)))
+    let hnpv := (← (← getMainGoal).getDecl).lctx.findFromUserName? `hnp |>.get!.fvarId
+    let msg ← Tactic.tryCatch
+      (do absurd m (mkFVar hnpv); pure "")
+      (fun ex => ex.toMessageData.toString)
+    unless hasSubstr msg "metavariables" do
+      throwError "expected absurd mvar rejection, got: {msg}"
+    let hpv := (← (← getMainGoal).getDecl).lctx.findFromUserName? `hp |>.get!.fvarId
+    absurd (mkFVar hpv) (mkFVar hnpv)
+
 end TacticMainGoalTest

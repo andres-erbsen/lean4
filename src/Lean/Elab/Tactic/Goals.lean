@@ -12,6 +12,12 @@ public section
 
 namespace Lean.Elab.Tactic
 
+private def stripMsgWrappers : MessageData → MessageData
+  | .withContext _ m       => stripMsgWrappers m
+  | .withNamingContext _ m => stripMsgWrappers m
+  | .tagged _ m            => stripMsgWrappers m
+  | m                      => m
+
 /--
 Extract an informative inner error message from a failed atomic tactic attempt, ignoring bare
 `Alternative.failure` throws (`"Failed"` / `"failed"`) and non-abort internal exceptions.
@@ -23,10 +29,16 @@ def extractInnerError? (ex : Exception) (msgsBefore : Nat) : CoreM (Option Messa
   else if ex matches .internal .. then
     return none
   else
-    let s ← ex.toMessageData.toString
-    if s == "Failed" || s == "failed" then
-      return none
-    return some ex.toMessageData
+    match stripMsgWrappers ex.toMessageData with
+    | .ofFormatWithInfos { fmt := .text s, .. } =>
+      if s == "Failed" || s == "failed" then
+        return none
+      return some ex.toMessageData
+    | _ =>
+      let s ← ex.toMessageData.toString
+      if s == "Failed" || s == "failed" then
+        return none
+      return some ex.toMessageData
 
 /-- What a failed atomic attempt reports. -/
 structure AttemptFailure where
@@ -48,6 +60,11 @@ class MonadGoals (m : Type → Type) (γ : outParam Type) where
   throws, restores the saved state with `restoreInfo := true` and returns the failure.
   -/
   tryAtomic        : {α : Type} → m α → m (Except AttemptFailure α)
+  /--
+  Optional equality check on extra per-goal state beyond the underlying `MVarId` (e.g.,
+  `Grind.Goal.nextDeclIdx` / `inconsistent`), used by `progress`. Defaults to `true`.
+  -/
+  goalStateEq      : γ → γ → Bool := fun _ _ => true
 
 instance : MonadGoals TacticM MVarId where
   mvarId g := g
@@ -270,10 +287,11 @@ private def goalUnchanged (snap : GoalSnapshot) (mvAfter : MVarId) : MetaM Bool 
   return idx == snap.hyps.size
 
 /--
-Runs `x` and throws if the unsolved goals afterward equal those before: same count, and
+Runs `x` and throws if the unsolved goals afterward equal those before: same count, matching
+per-goal extra state (`MonadGoals.goalStateEq`, e.g. `Grind.Goal` internalization state), and
 pairwise equal instantiated target and non-implementation-detail hypotheses (types and dependent
-`let`-values; non-dependent `have` values and hypothesis user-names / alpha-renaming are
-ignored). Compares `MVarId`s and pointers first (`O(#goals)` when unchanged and
+`let`-values; non-dependent `have` values and binder user-names / `BinderInfo` via `Expr.eqv`
+are ignored). Compares `MVarId`s and pointers first (`O(#goals)` when unchanged and
 metavariable-free, `O(goals + hyps)` otherwise). Does not roll back on failure.
 -/
 @[specialize]
@@ -286,8 +304,11 @@ def progress {m : Type → Type} {γ : Type} {α : Type}
   let a ← x
   let gsAfter ← MonadGoals.getUnsolvedGoals (m := m)
   if gsAfter.length == snapBefore.length then
-    let unchanged ← liftM ((snapBefore.zip gsAfter).allM fun (snap, gAfter) =>
-      goalUnchanged snap (MonadGoals.mvarId (m := m) gAfter) : MetaM Bool)
+    let unchanged ← liftM (((gsBefore.zip snapBefore).zip gsAfter).allM
+      fun ((gBefore, snap), gAfter) => do
+        if !MonadGoals.goalStateEq (m := m) gBefore gAfter then
+          return false
+        goalUnchanged snap (MonadGoals.mvarId (m := m) gAfter) : MetaM Bool)
     if unchanged then
       throwError "progress: failed to make progress"
   return a
@@ -460,33 +481,10 @@ def whileGoals {m : Type → Type} {γ : Type}
       let subgoals ← MonadGoals.getUnsolvedGoals (m := m)
       MonadGoals.setGoals (subgoals ++ gs)
 
-@[specialize]
-private def repeatAllGo {m : Type → Type} {γ : Type}
-    [Monad m] [MonadGoals m γ] [MonadControlT MetaM m] [MonadLiftT MetaM m]
-    (x : m Unit) (fuel : Nat) (gs : List γ) (acc : Array γ := #[]) :
-    m (Array γ × { k : Nat // k ≤ fuel }) :=
-  match fuel, gs with
-  | 0, gs => return (acc ++ gs.toArray, ⟨0, Nat.le_refl 0⟩)
-  | n + 1, [] => return (acc, ⟨n + 1, Nat.le_refl _⟩)
-  | n + 1, g :: gs => do
-    MonadGoals.setGoals [g]
-    if (← MonadGoals.getUnsolvedGoals (m := m)).isEmpty then
-      repeatAllGo x (n + 1) gs acc
-    else
-      liftM (Core.checkSystem "repeatAll" : MetaM Unit)
-      if ← tryCommit (withGoalCtx g x) then
-        let subgoals ← MonadGoals.getUnsolvedGoals (m := m)
-        let (acc, ⟨fuel', hle⟩) ← repeatAllGo x n subgoals acc
-        let (acc, ⟨fuel'', hle2⟩) ← repeatAllGo x fuel' gs acc
-        return (acc, ⟨fuel'', Nat.le_trans hle2 (Nat.le_trans hle (Nat.le_succ n))⟩)
-      else
-        repeatAllGo x (n + 1) gs (acc.push g)
-termination_by (fuel, gs.length)
-
 /--
 Applies `x` repeatedly across all unsolved goals: for each goal (focused in its context), if
-`tryCommit x` succeeds, recurses on the produced subgoals; otherwise keeps the goal. Checks
-`Core.checkSystem` and stops after `maxIters` successful steps without throwing.
+`tryCommit x` succeeds, continues depth-first on the produced subgoals; otherwise keeps the goal.
+Checks `Core.checkSystem` and stops after `maxIters` successful steps without throwing.
 
 Note: `x` must fail once no further progress applies (or be wrapped in `progress`), otherwise
 an always-succeeding no-op `x` will run `maxIters` steps before stopping.
@@ -495,8 +493,26 @@ an always-succeeding no-op `x` will run `maxIters` steps before stopping.
 def repeatAll {m : Type → Type} {γ : Type}
     [Monad m] [MonadGoals m γ] [MonadControlT MetaM m] [MonadLiftT MetaM m]
     (x : m Unit) (maxIters : Nat := 100000) : m Unit := do
-  let gs ← MonadGoals.getUnsolvedGoals (m := m)
-  let (acc, _) ← repeatAllGo x maxIters gs
+  let mut pending ← MonadGoals.getUnsolvedGoals (m := m)
+  let mut fuel := maxIters
+  let mut acc : Array γ := #[]
+  while !pending.isEmpty do
+    if fuel == 0 then
+      acc := acc ++ pending.toArray
+      break
+    let g :: gs := pending | break
+    MonadGoals.setGoals [g]
+    if (← MonadGoals.getUnsolvedGoals (m := m)).isEmpty then
+      pending := gs
+    else
+      liftM (Core.checkSystem "repeatAll" : MetaM Unit)
+      if ← tryCommit (withGoalCtx g x) then
+        let subgoals ← MonadGoals.getUnsolvedGoals (m := m)
+        pending := subgoals ++ gs
+        fuel := fuel - 1
+      else
+        acc := acc.push g
+        pending := gs
   MonadGoals.setGoals acc.toList
 
 /--

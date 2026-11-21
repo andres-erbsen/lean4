@@ -290,6 +290,7 @@ syntax (name := gProveByIncomplete) "g_proveBy_incomplete" : grind
 
 /--
 error: Tactic `proveBy` failed: auxiliary goal has unsolved subgoals
+⊢ False
 
 ⊢ False
 -/
@@ -605,3 +606,117 @@ example (p : Prop) : p → True ∧ p := by
   sym => g_both_ns
 
 end BothNamespaces
+
+/-! ## 10. Audit regressions (`withIntroN`, `absurd`, `assumption?`, `.natural`, `have`, `progress`) -/
+
+section AuditRegressions
+open Lean.Elab.Tactic.Grind MainGoal
+
+-- 1. `withIntroN 0` with non-empty `names` introduces 0 binders; `_` in `names` stays hygienic;
+--    failing `withIntroN` rolls back atomically with no partial intro leak.
+syntax (name := gAuditIntroN) "g_audit_introN" : grind
+@[grind_tactic gAuditIntroN] def evalGAuditIntroN : GrindTactic := fun _ => do
+  withIntroN 0 (names := [`unused1, `unused2]) fun hs => do
+    unless hs.isEmpty do throwError "expected 0 intros"
+    let ty ← getMainTarget
+    unless ty.isForall do throwError "withIntroN 0 should not have introduced binders"
+  -- Failing `withIntroN 3` on a 2-binder goal must not leak partial intros.
+  let targetBefore ← getMainTarget
+  let ok ← tryCommit (withIntroN 3 (names := [`a, `b]) fun _ => pure ())
+  if ok then throwError "expected withIntroN 3 to fail on 2-binder goal"
+  let targetAfter ← getMainTarget
+  unless targetBefore == targetAfter do
+    throwError "withIntroN leaked partial intros on failure"
+  -- `_` in `names` uses a fresh binder-derived name, not literal `_`.
+  withIntroN 2 (names := [`_, `hp]) fun hs => do
+    unless hs.size == 2 do throwError "expected 2 intros"
+    let decl0 ← hs[0]!.fvarId!.getDecl
+    if decl0.userName == `_ then
+      throwError "expected hygienic name for `_`, got literal `_`"
+    exact hs[1]!
+
+example (p q : Prop) : q → p → p := by
+  sym => g_audit_introN
+
+-- 2. `Grind.MainGoal.absurd` rejects non-`Prop` hypothesis & `exfalsoWith` rejects mvars.
+syntax (name := gAuditAbsurdNonProp) "g_audit_absurd_nonprop" : grind
+@[grind_tactic gAuditAbsurdNonProp] def evalGAuditAbsurdNonProp : GrindTactic := fun _ => do
+  withIntroN 2 (names := [`n, `hfn]) fun hs => do
+    let ok ← tryCommit (absurd hs[0]! hs[1]!)
+    if ok then throwError "expected absurd to reject non-Prop hypothesis"
+    let m ← mkFreshExprMVar (some (mkConst ``False))
+    let ok2 ← tryCommit (exfalsoWith m)
+    if ok2 then throwError "expected exfalsoWith to reject metavariable"
+    exact (mkApp hs[1]! hs[0]!)
+
+example : Nat → (Nat → False) → False := by
+  sym => g_audit_absurd_nonprop
+
+-- 3. `Grind.MainGoal.assumption` works with `.syntheticOpaque` target metavariables after `refine`.
+syntax (name := gAuditAssumptionSynthOpaque) "g_audit_assumption_synth_opaque" : grind
+@[grind_tactic gAuditAssumptionSynthOpaque] def evalGAuditAssumptionSynthOpaque : GrindTactic := fun _ => do
+  withIntro fun hp => do
+    let mQ ← mkFreshExprSyntheticOpaqueMVar (mkSort 0)
+    let mPf ← mkFreshExprSyntheticOpaqueMVar mQ
+    let goal ← getMainGoal
+    let ((), rem) ← onGoal { goal with mvarId := mPf.mvarId! } assumption
+    unless rem.isEmpty do
+      throwError "expected assumption to close syntheticOpaque target metavariable"
+    unless ← mQ.mvarId!.isAssigned do
+      throwError "expected assumption to assign syntheticOpaque metavariable ?Q"
+    exact hp
+
+example (p : Prop) : p → p := by
+  sym => g_audit_assumption_synth_opaque
+
+-- 4. `reshareSubgoal` & `dsimpMainGoal` preserve `.natural` kind on data-witness goals with
+--    reducible alias types.
+@[reducible] def MyNatAlias := Nat
+
+syntax (name := gAuditReshareNatural) "g_audit_reshare_natural" : grind
+@[grind_tactic gAuditReshareNatural] def evalGAuditReshareNatural : GrindTactic := fun _ => do
+  let m ← withMainContext <| mkFreshExprMVar (some (mkConst ``MyNatAlias)) .natural `w
+  let m' ← reshareSubgoal m.mvarId!
+  unless (← m'.getKind).isNatural do
+    throwError "reshareSubgoal clobbered .natural data witness to syntheticOpaque"
+  m'.assign (mkNatLit 0)
+  refl
+
+example : (0 : Nat) = 0 := by
+  sym => g_audit_reshare_natural
+
+-- 5. `checkHoleFreeExtension` catches modifying a non-dependent `have` value in the local context.
+syntax (name := gAuditHaveMutation) "g_audit_have_mutation" : grind
+@[grind_tactic gAuditHaveMutation] def evalGAuditHaveMutation : GrindTactic := fun _ => do
+  let ok ← tryCommit <| liftMetaTactic fun g => do
+    let decl ← g.getDecl
+    let some hdecl := decl.lctx.findFromUserName? `hv | throwError "missing hv"
+    let lctx' := decl.lctx.modifyLocalDecl hdecl.fvarId fun _ =>
+      .ldecl hdecl.index hdecl.fvarId hdecl.userName hdecl.type (mkNatLit 1) true hdecl.kind
+    let mNew ← mkFreshExprMVarAt lctx' decl.localInstances decl.type .syntheticOpaque decl.userName
+    g.assign mNew
+    return [mNew.mvarId!]
+  if ok then
+    throwError "checkHoleFreeExtension failed to reject non-dependent `have` value mutation"
+  refl
+
+example : (0 : Nat) = 0 := by
+  have hv : Nat := 0
+  sym => g_audit_have_mutation
+
+-- 6. `Grind.MainGoal.note` runs `occursCheck` on `type?`, and `progress internalize` succeeds.
+syntax (name := gAuditNoteAndProgress) "g_audit_note_and_progress" : grind
+@[grind_tactic gAuditNoteAndProgress] def evalGAuditNoteAndProgress : GrindTactic := fun _ => do
+  withIntro (internalize := false) fun h => do
+    progress (internalize 1)
+    let okNoProg ← tryCommit (progress (internalize 1))
+    if okNoProg then throwError "expected progress (internalize 1) to fail when nothing pending"
+    let g := (← getMainGoal).mvarId
+    let okCycle ← tryCommit (discard <| note (mkConst ``True.intro) (type? := some (mkMVar g)))
+    if okCycle then throwError "expected note to reject occursCheck failure on type?"
+    exact h
+
+example (p : Prop) : p → p := by
+  sym => g_audit_note_and_progress
+
+end AuditRegressions

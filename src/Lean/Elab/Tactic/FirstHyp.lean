@@ -18,14 +18,17 @@ private def firstHypCore {m : Type → Type} {γ : Type} {α : Type}
     [Monad m] [MonadGoals m γ] [MonadError m] [MonadControlT MetaM m] [MonadLiftT MetaM m]
     (f : Expr → Expr → m α) (reverse : Bool := true) (except : List Expr := [])
     (collectErr : Bool := false) : m (Option α × Option MessageData) := do
-  let g :: _ ← MonadGoals.getUnsolvedGoals (m := m) | throwError "No goals to be solved"
+  let g :: outerGs ← MonadGoals.getUnsolvedGoals (m := m) | throwError "No goals to be solved"
   (MonadGoals.mvarId (m := m) g).withContext do
     let hyps ← (Meta.localHypTypes (reverse := reverse) (except := except) :
       MetaM (Array (Expr × Expr)))
     let mut lastErr? : Option MessageData := none
     for (h, ty) in hyps do
-      match ← MonadGoals.tryAtomic (f h ty) with
-      | .ok res => return (some res, none)
+      match ← MonadGoals.tryAtomic (MonadGoals.setGoals [g] *> f h ty) with
+      | .ok res =>
+        let remaining ← MonadGoals.getUnsolvedGoals (m := m)
+        MonadGoals.setGoals (remaining ++ outerGs)
+        return (some res, none)
       | .error fail =>
         if collectErr then
           if let some msg := fail.msg? then
@@ -70,9 +73,10 @@ def firstHyp {m : Type → Type} {γ : Type} {α : Type}
 Focuses the main goal and iterates over a snapshot of its non-implementation-detail hypotheses
 `(h, ty)` (newest first by default, skipping free variables in `except`). Before each call,
 skips hypotheses no longer present in the focused goal and stops immediately if the focused
-goal was closed (never spilling onto sibling goals). Each call runs in the then-current
-focused goal's context with up-to-date instantiated `ty`. Restores outer goals on exit or
-throw.
+goal was closed (never spilling onto sibling goals). If `f` splits the focused goal into
+multiple subgoals, subsequent iterations continue on the new head subgoal. Each call runs in
+the then-current focused goal's context with up-to-date instantiated `ty`. Restores outer
+goals on exit or throw.
 -/
 @[specialize]
 def forHyp {m : Type → Type} {γ : Type}

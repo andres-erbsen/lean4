@@ -98,7 +98,8 @@ private def checkSyntaxNodeKindAtNamespacesWith [Monad m] [MonadEnv m] [MonadErr
   | .anonymous   => checkSyntaxNodeKindWith pred k
   | _ => throwError "failed"
 
-def checkSyntaxNodeKindAtNamespaces [Monad m] [MonadEnv m] [MonadError m] (k : Name) : Name → m Name :=
+def checkSyntaxNodeKindAtNamespaces [Monad m] [MonadEnv m] [MonadError m] (k : Name) :
+    Name → m Name :=
   checkSyntaxNodeKindAtNamespacesWith Parser.isValidSyntaxNodeKind k
 
 def checkSyntaxNodeKindAtCurrentNamespaces (k : Name) : AttrM Name := do

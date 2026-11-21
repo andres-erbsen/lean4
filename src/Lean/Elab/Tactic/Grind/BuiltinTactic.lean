@@ -519,7 +519,8 @@ where
     <| Tactic.withRecover recover <| evalTactic seq
   replaceMainGoal []
 
-@[builtin_grind_tactic Parser.Tactic.Grind.«first»] partial def evalFirst : GrindTactic := fun stx => do
+@[builtin_grind_tactic Parser.Tactic.Grind.«first»]
+partial def evalFirst : GrindTactic := fun stx => do
   let `(grind| first $[($s:grindSeq)]*) := stx | throwUnsupportedSyntax
   loop s 0
 where

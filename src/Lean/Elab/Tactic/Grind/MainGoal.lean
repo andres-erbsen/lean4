@@ -41,9 +41,10 @@ private def checkHoleFreeExtension (oldLCtx newLCtx : LocalContext) : MetaM Unit
         (hypothesis `{dOld.userName}` at index {i} was replaced or reverted)"
     unless Sym.isSameExpr dOld.type dNew.type do
       throwError "cannot modify hypothesis `{dOld.userName}` in `sym =>` mode"
-    unless dOld.isLet == dNew.isLet do
+    unless dOld.isLet (allowNondep := true) == dNew.isLet (allowNondep := true) &&
+        dOld.isLet (allowNondep := false) == dNew.isLet (allowNondep := false) do
       throwError "cannot modify hypothesis `{dOld.userName}` in `sym =>` mode"
-    match dOld.value?, dNew.value? with
+    match dOld.value? (allowNondep := true), dNew.value? (allowNondep := true) with
     | some v1, some v2 =>
       unless Sym.isSameExpr v1 v2 do
         throwError "cannot modify let-declaration `{dOld.userName}` in `sym =>` mode"
@@ -101,7 +102,7 @@ private def wrapMetaSubgoals (goal : Meta.Grind.Goal) (oldLCtx : LocalContext)
 
 private def ensureMainHypFVarId (op : Name) (h : Expr) : GrindTacticM FVarId := do
   let g := (← getMainGoal).mvarId
-  let .fvar fvarId := h
+  let .fvar fvarId := h.consumeMData
     | throwTacticEx op g m!"expected hypothesis (free variable), got{indentExpr h}"
   let lctx := (← g.getDecl).lctx
   unless lctx.contains fvarId do
@@ -157,7 +158,7 @@ def exact [ExprArg GrindTacticM α] (e : α) (check : Bool := true)
   let g := goal.mvarId
   g.withContext do
     g.checkNotAssigned `exact
-    let e ← ExprArg.run e
+    let e ← instantiateMVars (← ExprArg.run e)
     ensureNoStaleFVars `exact g e
     if check then
       let target ← g.getType
@@ -169,6 +170,7 @@ def exact [ExprArg GrindTacticM α] (e : α) (check : Bool := true)
     unless allowMVars do
       if e.hasExprMVar then
         throwTacticEx `exact g m!"resulting expression contains metavariables{indentExpr e}"
+    g.checkNotAssigned `exact
     checkedAssignMain `exact g e
     replaceMainGoal []
 
@@ -252,12 +254,13 @@ def apply [ExprArg GrindTacticM α] (e : α) : GrindTacticM Unit := commitGrindI
   let goal ← getMainGoal
   let g := goal.mvarId
   let rule ← g.withContext do
-    let e ← ExprArg.run e
+    g.checkNotAssigned `apply
+    let e ← instantiateMVars (← ExprArg.run e)
     ensureNoStaleFVars `apply g e
     unless ← occursCheck g e do
       throwTacticEx `apply g
         m!"occurs check failed: expression{indentExpr e}\ncontains the goal `{mkMVar g}`"
-    Sym.mkBackwardRuleFromExpr (← instantiateMVars e)
+    Sym.mkBackwardRuleFromExpr e
   applyBackwardRule rule
 
 /--
@@ -273,7 +276,7 @@ def note [ExprArg GrindTacticM α] (val : α) (name : Name := .anonymous)
     let goal ← getMainGoal
     let g := goal.mvarId
     let (mvarId, introName) ← g.withContext do
-      let val ← ExprArg.run val
+      let val ← instantiateMVars (← ExprArg.run val)
       ensureNoStaleFVars `note g val
       unless ← occursCheck g val do
         throwTacticEx `note g
@@ -281,7 +284,11 @@ def note [ExprArg GrindTacticM α] (val : α) (name : Name := .anonymous)
       let valType ← inferType val
       let type ← match type? with
         | some t =>
+          let t ← instantiateMVars t
           ensureNoStaleFVars `note g t
+          unless ← occursCheck g t do
+            throwTacticEx `note g
+              m!"occurs check failed: type{indentExpr t}\ncontains the goal `{mkMVar g}`"
           unless Sym.isSameExpr valType t do
             unless ← withAssignableSyntheticOpaque <| isDefEq valType t do
               Term.throwTypeMismatchError none t valType val
@@ -314,14 +321,15 @@ def proveBy [ExprArg GrindTacticM α] (type : α) (tac : GrindTacticM Unit) :
   let goal ← getMainGoal
   let g := goal.mvarId
   let mvar ← g.withContext do
-    let type ← ExprArg.run type
+    let type ← instantiateMVars (← ExprArg.run type)
     ensureNoStaleFVars `proveBy g type
     let type ← liftSymM <| Sym.preprocessExpr type
     mkFreshExprSyntheticOpaqueMVar type
   let auxGoal : Meta.Grind.Goal := { goal with mvarId := mvar.mvarId! }
   let ((), remaining) ← onGoal auxGoal tac
   unless remaining.isEmpty do
-    throwTacticEx `proveBy mvar.mvarId! "auxiliary goal has unsolved subgoals"
+    throwTacticEx `proveBy mvar.mvarId!
+      m!"auxiliary goal has unsolved subgoals\n{goalsToMessageData (remaining.map (·.mvarId))}"
   unless ← mvar.mvarId!.isAssigned do
     throwTacticEx `proveBy mvar.mvarId! "auxiliary goal was not assigned"
   instantiateMVars mvar
@@ -338,7 +346,7 @@ against the current target.
 -/
 def change [ExprArg GrindTacticM α] (t : α) (check : Bool := true) : GrindTacticM Unit :=
   commitGrindIfNoEx do
-    let t ← withMainContext <| ExprArg.run t
+    let t ← withMainContext do instantiateMVars (← ExprArg.run t)
     changeCore t check
 
 private def replaceTargetEqCore (t pf : Expr) : GrindTacticM Unit :=
@@ -361,7 +369,7 @@ def replaceTargetEq [ExprArg GrindTacticM α] [ExprArg GrindTacticM β]
     (t : α) (pf : β) : GrindTacticM Unit :=
   commitGrindIfNoEx do
     let (t, pf) ← withMainContext do
-      return (← ExprArg.run t, ← ExprArg.run pf)
+      return (← instantiateMVars (← ExprArg.run t), ← instantiateMVars (← ExprArg.run pf))
     replaceTargetEqCore t pf
 
 /--
@@ -373,26 +381,35 @@ def exfalso : GrindTacticM Unit :=
 
 /--
 Closes the main goal from a proof `pf` of `False` (evaluated in the main goal's local context
-via `ExprArg`) using `False.elim`.
+via `ExprArg`) using `False.elim`. Rejects unassigned metavariables in `pf` unless `allowMVars`
+is `true`.
 -/
-def exfalsoWith [ExprArg GrindTacticM α] (pf : α) : GrindTacticM Unit := commitGrindIfNoEx do
+def exfalsoWith [ExprArg GrindTacticM α] (pf : α)
+    (allowMVars : Bool := false) : GrindTacticM Unit := commitGrindIfNoEx do
   let goal ← getMainGoal
   let g := goal.mvarId
   g.withContext do
     g.checkNotAssigned `exfalsoWith
-    let pf ← ExprArg.run pf
+    let pf ← instantiateMVars (← ExprArg.run pf)
     ensureNoStaleFVars `exfalsoWith g pf
     let pfType ← inferType pf
     unless Sym.isSameExpr pfType (mkConst ``False) do
       unless ← withAssignableSyntheticOpaque <| isDefEq pfType (mkConst ``False) do
         Term.throwTypeMismatchError none (mkConst ``False) pfType pf
+    let pf ← instantiateMVars pf
+    unless allowMVars do
+      if pf.hasExprMVar then
+        throwTacticEx `exfalsoWith g
+          m!"resulting expression contains metavariables{indentExpr pf}"
+    g.checkNotAssigned `exfalsoWith
     let target ← g.getType
     let val ← mkFalseElim target pf
     checkedAssignMain `exfalsoWith g val
     replaceMainGoal []
 
 /--
-Closes the main goal from two contradictory hypotheses `h : p` and `hn : ¬p` (or `p → False`).
+Closes the main goal from two contradictory hypotheses `h : p` and `hn : ¬p` (or `p → False`)
+where `p : Prop`.
 -/
 def absurd (h hn : Expr) : GrindTacticM Unit := commitGrindIfNoEx do
   let fvH ← ensureMainHypFVarId `absurd h
@@ -401,12 +418,15 @@ def absurd (h hn : Expr) : GrindTacticM Unit := commitGrindIfNoEx do
   let g := goal.mvarId
   g.withContext do
     g.checkNotAssigned `absurd
-    let hType ← fvH.getType
-    let hnType ← fvHn.getType
+    let hType ← instantiateMVars (← fvH.getType)
+    unless ← Meta.isProp hType do
+      throwTacticEx `absurd g m!"proposition expected for hypothesis type{indentExpr hType}"
+    let hnType ← instantiateMVars (← fvHn.getType)
     let expected := mkNot hType
     unless Sym.isSameExpr hnType expected do
       unless ← withAssignableSyntheticOpaque <| isDefEq hnType expected do
         Term.throwTypeMismatchError none expected hnType (mkFVar fvHn)
+    g.checkNotAssigned `absurd
     let target ← g.getType
     let val ← mkAbsurd target (mkFVar fvH) (mkFVar fvHn)
     checkedAssignMain `absurd g val
