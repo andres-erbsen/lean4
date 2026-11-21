@@ -106,4 +106,5 @@ If you use a setup where you cannot directly start your editor from the command 
 ## Metaprogramming Subsystems
 
 - [Quasi-Quoted `Expr` Patterns](expr_quot.md): surface syntax, matching engines, term construction, goal/subterm streams, and diagnostics for `` `(expr[rel]| ...) ``.
+- [Goal-Implicit Tactic Programming (`Tactic.MainGoal` & `Grind.MainGoal`)](tactic_main_goal.md): motivation, `MonadGoals` tacticals, `ExprArg` context refreshing, reference, and `sym =>` invariants.
 - [Expr Quotation Architectural Decision Records](expr_quot_adr.md): internal module map and architectural design rationale.

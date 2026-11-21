@@ -3,7 +3,9 @@
 This document records the internal module map and architectural decisions behind Lean's
 quasi-quoted `Expr` pattern and term-building subsystem (`` `(expr[rel]| ...) ``) and its
 companion goal-combinator and `sym =>` tactic ergonomics helpers. For user-facing syntax,
-semantics, and porting idioms, see [expr_quot.md](expr_quot.md).
+semantics, and porting idioms, see [expr_quot.md](expr_quot.md); for the `MVarId`-free
+`MainGoal` / `Grind.MainGoal` tactic API guide and reference, see
+[tactic_main_goal.md](tactic_main_goal.md).
 
 ## Internal Module and Extension Map
 
@@ -941,7 +943,9 @@ term"` errors when both namespaces are open, and a lowest-common-denominator `st
 
 **Consequences & Trade-offs:**
 - One implementation of goal-list control flow and atomic rollback shared across `TacticM` and
-  `GrindTacticM`, with per-monad primitives resolved cleanly by type when both namespaces are open.
+  `GrindTacticM`, with per-monad primitives resolved cleanly by type when both namespaces are open
+  (see [tactic_main_goal.md](tactic_main_goal.md) for the user-facing guide, mental model, and
+  complete signature reference).
 - Seven simple core built-ins (`assumption`, `contradiction`, `revert`, `clear`, `substVars`,
   `left`, `right` in `BuiltinTactic.lean`) and `Grind` elaborators (`evalFinish`, `evalSymDSimp`,
   `evalSymInternalize*`, `evalSymByContra`) delegate directly to the new primitives.
@@ -976,8 +980,9 @@ identified two systemic hazards:
   - In `src/Lean/Elab/Util.lean`, update `syntaxNodeKindOfAttrParam` to check
     `isRegisteredSyntaxNodeKind` across `currNamespace` and `defaultParserNamespace` before falling
     back to `isValidSyntaxNodeKind`.
-  - Qualify `@[builtin_tactic Lean.Parser.Tactic.«injection»]` and `«injections»` in
-    `src/Lean/Elab/Tactic/Injection.lean` alongside core's other qualified builtin tactics.
+  - Qualify `@[builtin_tactic ...]` attributes in `src/Lean/Elab/Tactic/Change.lean`,
+    `src/Lean/Elab/Tactic/ElabTerm.lean`, `src/Lean/Elab/Tactic/Injection.lean`, and
+    `src/Lean/Elab/Tactic/BuiltinTactic.lean` alongside core's other qualified builtin tactics.
 - **Opt-in `MainGoal` sub-namespaces**:
   - Move all goal-implicit primitives and new tacticals into `Lean.Elab.Tactic.MainGoal` and
     `Lean.Elab.Tactic.Grind.MainGoal`, dropping `protected` from `subst`, `substEq`, `substVars`,

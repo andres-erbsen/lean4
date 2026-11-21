@@ -377,11 +377,16 @@ def _root_.Lean.MVarId.firstHyp {ε : Type} [Monad m] [MonadControlT MetaM m]
     (mvarId : MVarId) (f : Expr → Expr → m α)
     (reverse : Bool := true) (except : List Expr := []) : m α
 
-def Elab.Tactic.firstHyp? (f : Expr → Expr → TacticM α)
-    (reverse : Bool := true) (except : List Expr := []) : TacticM (Option α)
+def Elab.Tactic.MainGoal.firstHyp? {m : Type → Type} {γ : Type} {α : Type}
+    [Monad m] [MonadGoals m γ] [MonadError m] [MonadControlT MetaM m] [MonadLiftT MetaM m]
+    (f : Expr → Expr → m α) (reverse : Bool := true) (except : List Expr := []) :
+    m (Option α)
 
-def Elab.Tactic.firstHyp (f : Expr → Expr → TacticM α)
-    (reverse : Bool := true) (except : List Expr := []) : TacticM α
+def Elab.Tactic.MainGoal.firstHyp {m : Type → Type} {γ : Type} {α : Type}
+    [Monad m] [MonadGoals m γ] [MonadError m] [MonadControlT MetaM m] [MonadLiftT MetaM m]
+    (f : Expr → Expr → m α) (reverse : Bool := true) (except : List Expr := []) : m α
+-- Re-exported directly in `Lean.Elab.Tactic`, `Lean.Elab.Tactic.Grind`, and
+-- `Lean.Elab.Tactic.Grind.MainGoal`; see `tactic_main_goal.md`.
 
 -- Zipper contexts & subterm/discriminant streams (`ExprPatternCore.lean`):
 structure ExprContext
@@ -437,26 +442,24 @@ Ltac chain_mp :=
   end.
 ```
 ```lean
-elab "chain_mp" : tactic => do
-  let goal ← getMainGoal
+open Lean Meta Elab Tactic MainGoal
+
+elab "chain_mp" : tactic =>
   firstHyp fun h₁ P =>
     firstHyp (except := [h₁]) fun h₂ ty₂ => do
-      let `(expr/reducible| $P → ?Q) := ty₂ | failure
-      unless ← isDefEq Q (← goal.getType) do failure
-      goal.assign (mkApp h₂ h₁)
-      replaceMainGoal []
+      let `(expr/reducible| $P → _) := ty₂ | failure
+      exact (mkApp h₂ h₁)
 ```
 
 **2. Contextual `change`, `rewrite`, and binder-descending `forall_and`**:
 
 ```lean
-open Lean Meta Elab Tactic
+open Lean Meta Elab Tactic MainGoal
 
 -- Contextual `change` via `subterms` + `ExprContext.fill`:
 elab "succ_to_add" : tactic => withMainContext do
-  let goal ← getMainGoal
   for case (`(Nat.succ ?n), ctx) in subterms (← getMainTarget) do
-    replaceMainGoal [← goal.replaceTargetDefEq (ctx.fill (← `(expr| ($n : Nat) + 1)))]
+    change (ctx.fill (← `(expr| ($n : Nat) + 1)))
     return
   throwError "succ_to_add: no `Nat.succ` found"
 
@@ -469,9 +472,9 @@ def findQuantifiedAddZero (hyps : Array (Expr × Expr)) : MetaM (Option (Expr ×
   return none
 ```
 
-- **Contextual `rewrite`**: pass an equality proof `eq` to `goal.rewrite (← goal.getType) eq`
-  followed by `goal.replaceTargetEq` so `kabstract` updates dependent occurrences (such as
-  `Decidable` instances in `ite`) cleanly.
+- **Contextual `rewrite`**: pass an equality proof `eq` to `MainGoal.rwTarget eq` (or
+  `goal.rewrite (← goal.getType) eq` followed by `goal.replaceTargetEq` in `MetaM`) so `kabstract`
+  updates dependent occurrences (such as `Decidable` instances in `ite`) cleanly.
 - **`MainGoal` / `Grind.MainGoal` over `MVarId` & `Syntax` round-tripping**: prefer the
   `MVarId`-free `Lean.Elab.Tactic.MainGoal` / `Lean.Elab.Tactic.Grind.MainGoal` primitives below
   (or `MVarId` operations for `MetaM` library code) rather than `Term.exprToSyntax`, which breaks
@@ -480,6 +483,10 @@ def findQuantifiedAddZero (hyps : Array (Expr × Expr)) : MetaM (Option (Expr ×
 
 ## Goal-Implicit Tacticals, `MainGoal`, and `Grind.MainGoal` (`sym =>`)
 
+> See [tactic_main_goal.md](tactic_main_goal.md) for the full design motivation, `LCtx` /
+> `ExprArg` mental model, hot-loop performance caveats, handle invalidation rules, and complete
+> primitive reference.
+
 For multi-step automation in `TacticM` and `GrindTacticM` (`sym =>` tactics), Lean provides an
 `MVarId`-free vocabulary split between shared goal-list tacticals over `MonadGoals` and mirrored
 goal-mutating primitives in two opt-in sub-namespaces:
@@ -487,9 +494,10 @@ goal-mutating primitives in two opt-in sub-namespaces:
 - `open Lean Meta Elab Tactic MainGoal` for `TacticM` tactics
 - `open Lean Meta Elab Tactic.Grind MainGoal` for `GrindTacticM` (`sym =>`) tactics
 
-(When opening both in the same file, write `open Lean.Elab.Tactic MainGoal Lean.Elab.Tactic.Grind
-Lean.Elab.Tactic.Grind.MainGoal`; generic tacticals resolve without qualification and concrete
-primitives resolve by monad type or explicit `Tactic.MainGoal.` / `Grind.MainGoal.` prefix.)
+(When opening both in the same file, write `open Lean Meta Elab`, `open Lean.Elab.Tactic MainGoal`,
+and `open Lean.Elab.Tactic.Grind MainGoal`; generic tacticals resolve without qualification and
+concrete primitives resolve by monad type or explicit `Tactic.MainGoal.` / `Grind.MainGoal.`
+prefix.)
 Four non-colliding combinators (`firstHyp`, `firstHyp?`, `whileGoals`, `andThenSubgoals`) are also
 re-exported directly in `Lean.Elab.Tactic` and `Lean.Elab.Tactic.Grind`.
 
@@ -506,6 +514,7 @@ class MonadGoals (m : Type → Type) (γ : outParam Type) where
   getUnsolvedGoals : m (List γ)
   setGoals         : List γ → m Unit
   tryAtomic        : {α : Type} → m α → m (Except AttemptFailure α)
+  goalStateEq      : γ → γ → Bool := fun _ _ => true
 
 class ExprArg (m : Type → Type) (α : Type) where
   run : α → m Expr
@@ -553,12 +562,13 @@ Tactical behavior:
   `andThenSubgoals tac first rest` focuses `[g]`, runs `tac`, runs `first` on subgoal `0`, and runs
   `rest` on each remaining subgoal not already assigned/closed by `first` (skipping solved witness
   goals such as `?m : Nat` automatically).
-- **`progress`, `forHyp`, `hasHyp`, `getHypType`**: `progress x` compares goal counts, instantiated
-  targets, and non-implementation-detail hypotheses (types and dependent `let` values) before/after
-  `x` (with `MVarId`/pointer fast paths) and throws if unchanged. `forHyp` iterates over a snapshot
-  of hypotheses focused on `[g]`, skipping cleared/dead handles and stopping once `[g]` closes.
-  `getHypType h` validates that `h` is an `.fvar` in the main goal's context and returns its
-  instantiated type.
+- **`progress`, `forHyp`, `hasHyp`, `getHypType`**: `progress x` compares goal counts, per-goal
+  state (`MonadGoals.goalStateEq`, e.g. `Grind.Goal` internalization progress), instantiated
+  targets, and non-implementation-detail hypotheses (types and dependent `let` values, modulo
+  binder user-names and `BinderInfo` via `Expr.eqv`) before/after `x` (with `MVarId`/pointer fast
+  paths) and throws if unchanged. `forHyp` iterates over a snapshot of hypotheses focused on `[g]`,
+  skipping cleared/dead handles and stopping once `[g]` closes. `getHypType h` validates that `h`
+  is an `.fvar` in the main goal's context and returns its instantiated type.
 
 Comparing against Rocq `Ltac`:
 
