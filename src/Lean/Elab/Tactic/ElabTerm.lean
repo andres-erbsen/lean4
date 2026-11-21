@@ -97,7 +97,7 @@ def closeMainGoalUsing (tacName : Name) (x : Expr → Name → TacticM Expr) (ch
       pushGoal mvarId
       throw ex)
 
-@[builtin_tactic «exact»] def evalExact : Tactic := fun stx => do
+@[builtin_tactic Lean.Parser.Tactic.«exact»] def evalExact : Tactic := fun stx => do
   match stx with
   | `(tactic| exact $e) => closeMainGoalUsing `exact fun type _ => elabTermEnsuringType e type
   | _ => throwUnsupportedSyntax
@@ -222,7 +222,7 @@ def refineCore (stx : Syntax) (tagSuffix : Name) (allowNaturalHoles : Bool) : Ta
       mvarId.assign val
       replaceMainGoal mvarIds'
 
-@[builtin_tactic «refine»] def evalRefine : Tactic := fun stx =>
+@[builtin_tactic Lean.Parser.Tactic.«refine»] def evalRefine : Tactic := fun stx =>
   match stx with
   | `(tactic| refine $e) => refineCore e `refine (allowNaturalHoles := false)
   | _                    => throwUnsupportedSyntax

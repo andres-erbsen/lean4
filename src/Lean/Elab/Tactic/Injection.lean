@@ -29,7 +29,7 @@ private def tryAssumption (mvarId : MVarId) : MetaM (List MVarId) := do
   else
     return [mvarId]
 
-@[builtin_tactic «injection»] def evalInjection : Tactic := fun stx => do
+@[builtin_tactic Lean.Parser.Tactic.«injection»] def evalInjection : Tactic := fun stx => do
   -- leading_parser nonReservedSymbol "injection " >> termParser >> withIds
   let fvarId ← elabAsFVar stx[1]
   let ids := getInjectionNewIds stx[2]
@@ -38,7 +38,7 @@ private def tryAssumption (mvarId : MVarId) : MetaM (List MVarId) := do
     | .solved                      => checkUnusedIds `injection mvarId ids; return []
     | .subgoal mvarId' _ unusedIds => checkUnusedIds `injection mvarId unusedIds; tryAssumption mvarId'
 
-@[builtin_tactic «injections»] def evalInjections : Tactic := fun stx => do
+@[builtin_tactic Lean.Parser.Tactic.«injections»] def evalInjections : Tactic := fun stx => do
   let ids := stx[1].getArgs.toList.map getNameOfIdent'
   liftMetaTactic fun mvarId => do
     match (← Meta.injections mvarId ids) with

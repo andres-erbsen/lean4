@@ -69,7 +69,7 @@ but using named placeholders or `?_` results in `change` to creating new goals.
 
 The tactic `show e` is interchangeable with `change e`, where the pattern `e` is applied to
 the main goal. -/
-@[builtin_tactic change] def evalChange : Tactic
+@[builtin_tactic Lean.Parser.Tactic.change] def evalChange : Tactic
   | `(tactic| change $newType:term $[$loc:location]?) => do
     withLocation (expandOptLocation (Lean.mkOptionalNode loc))
       (atLocal := fun h => do

@@ -78,19 +78,28 @@ def addMacroStack {m} [Monad m] [MonadOptions m] (msgData : MessageData) (macroS
         msgData ++ Format.line ++ "while expanding" ++ indentD elem.before)
       msgData
 
-def checkSyntaxNodeKind [Monad m] [MonadEnv m] [MonadError m] (k : Name) : m Name := do
-  if Parser.isValidSyntaxNodeKind (← getEnv) k then
+private def checkSyntaxNodeKindWith [Monad m] [MonadEnv m] [MonadError m]
+    (pred : Environment → SyntaxNodeKind → Bool) (k : Name) : m Name := do
+  if pred (← getEnv) k then
     return k
   if !(← getEnv).isExporting && !isPrivateName k then
     let k := mkPrivateName (← getEnv) k
-    if Parser.isValidSyntaxNodeKind (← getEnv) k then
+    if pred (← getEnv) k then
       return k
   throwError "failed"
 
-def checkSyntaxNodeKindAtNamespaces [Monad m] [MonadEnv m] [MonadError m] (k : Name) : Name → m Name
-  | n@(.str p _) => checkSyntaxNodeKind (n ++ k) <|> checkSyntaxNodeKindAtNamespaces k p
-  | .anonymous   => checkSyntaxNodeKind k
+def checkSyntaxNodeKind [Monad m] [MonadEnv m] [MonadError m] (k : Name) : m Name :=
+  checkSyntaxNodeKindWith Parser.isValidSyntaxNodeKind k
+
+private def checkSyntaxNodeKindAtNamespacesWith [Monad m] [MonadEnv m] [MonadError m]
+    (pred : Environment → SyntaxNodeKind → Bool) (k : Name) : Name → m Name
+  | n@(.str p _) =>
+    checkSyntaxNodeKindWith pred (n ++ k) <|> checkSyntaxNodeKindAtNamespacesWith pred k p
+  | .anonymous   => checkSyntaxNodeKindWith pred k
   | _ => throwError "failed"
+
+def checkSyntaxNodeKindAtNamespaces [Monad m] [MonadEnv m] [MonadError m] (k : Name) : Name → m Name :=
+  checkSyntaxNodeKindAtNamespacesWith Parser.isValidSyntaxNodeKind k
 
 def checkSyntaxNodeKindAtCurrentNamespaces (k : Name) : AttrM Name := do
   let ctx ← read
@@ -98,7 +107,12 @@ def checkSyntaxNodeKindAtCurrentNamespaces (k : Name) : AttrM Name := do
 
 def syntaxNodeKindOfAttrParam (defaultParserNamespace : Name) (stx : Syntax) : AttrM SyntaxNodeKind := do
   let k ← Attribute.Builtin.getId stx
-  checkSyntaxNodeKindAtCurrentNamespaces k
+  let currNs := (← read).currNamespace
+  checkSyntaxNodeKindAtNamespacesWith Parser.isRegisteredSyntaxNodeKind k currNs
+  <|>
+  checkSyntaxNodeKindWith Parser.isRegisteredSyntaxNodeKind (defaultParserNamespace ++ k)
+  <|>
+  checkSyntaxNodeKindAtNamespaces k currNs
   <|>
   checkSyntaxNodeKind (defaultParserNamespace ++ k)
   <|>

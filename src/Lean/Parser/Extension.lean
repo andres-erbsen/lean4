@@ -451,11 +451,24 @@ def addToken (tk : Token) (kind : AttributeKind) : AttrM Unit := do
 def addSyntaxNodeKind (env : Environment) (k : SyntaxNodeKind) : Environment :=
   parserExtension.addEntry env <| ParserExtension.Entry.kind k
 
+def isRegisteredSyntaxNodeKind (env : Environment) (k : SyntaxNodeKind) : Bool :=
+  (parserExtension.getState env).kinds.contains k
+
+private def isParserConst (env : Environment) (k : Name) : Bool :=
+  match env.find? k with
+  | some cinfo =>
+    match cinfo.type.getForallBody.getAppFn with
+    | .const n _ =>
+      n == ``Parser || n == ``TrailingParser || n == ``ParserDescr || n == ``TrailingParserDescr
+        || n == ``ParserFn
+    | _ => false
+  | none => false
+
 def isValidSyntaxNodeKind (env : Environment) (k : SyntaxNodeKind) : Bool :=
-  let kinds := (parserExtension.getState env).kinds
-  -- accept any constant in stage 1 (i.e. when compiled by stage 0) so that
-  -- we can add a built-in parser and its elaborator in the same stage
-  kinds.contains k || (Internal.isStage0 () && env.contains k)
+  -- In stage 1 (compiled by stage 0), also accept parser-typed constants so that
+  -- we can add a built-in parser and its elaborator in the same stage without
+  -- letting non-parser definitions silently capture builtin attribute keys.
+  isRegisteredSyntaxNodeKind env k || (Internal.isStage0 () && isParserConst env k)
 
 def getSyntaxNodeKinds (env : Environment) : List SyntaxNodeKind :=
   let kinds := (parserExtension.getState env).kinds
