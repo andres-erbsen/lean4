@@ -1,11 +1,20 @@
+/-
+Copyright (c) 2026 Lean FRO, LLC. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: Andres Erbsen, Sarah Fujimori
+-/
 module
 
-public import LAsm
-import LAsm.MemLemmas
+prelude
+public import Init
+public import Lean.Kernel.LAsm
+import Lean.Kernel.LAsm.MemLemmas
 
-namespace LAsm
+open Lean.Kernel.LAsm
 
-private theorem loadBytes_of_sep {w : AddrWidth} {m : Mem w.bits} {mW : MemWidth}
+namespace Lean.Kernel.LAsm
+
+theorem loadBytes_of_sep {w : AddrWidth} {m : Mem w.bits} {mW : MemWidth}
     {a : BitVec w.bits} {bs : List UInt8} {F : Mem w.bits → Prop}
     (hlen : bs.length = mW.bytes) (hsep : m =⋆ (Eq (bs.At a) ⋆ F)) :
     m.loadBytes a mW.bytes = some bs := by
@@ -206,4 +215,4 @@ theorem TopCallWp.mono {w : AddrWidth} {sig : List FnTy} {mod : PModule w sig}
 
 end
 
-end LAsm
+end Lean.Kernel.LAsm
